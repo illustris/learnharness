@@ -5,14 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { normalizeContext } from "@earendil-works/pi-ai";
-import { AUTH_PROVIDER_ENV_VARS } from "../src/core/auth-keys.ts";
+import { MODEL_PROVIDER_ENV_VARS } from "../src/core/auth-keys.ts";
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "lh-manual-catalog-"));
 const snapshot = path.join(scratch, "model-catalog.json");
 process.env.LH_DATA_DIR = scratch;
 process.env.LH_AUTH_FILE = path.join(scratch, "auth.json");
 fs.writeFileSync(process.env.LH_AUTH_FILE, "{}\n");
-for (const key of AUTH_PROVIDER_ENV_VARS) delete process.env[key];
+for (const key of MODEL_PROVIDER_ENV_VARS) delete process.env[key];
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 const { modelCatalog, validateModelsSettings } = await import("../src/server/model-catalog.ts");

@@ -19,11 +19,11 @@
 			# lockfile. `npm run build` bundles the core ones (core-plugins.json)
 			# and typechecks all of them, so each needs its dependencies.
 			pluginDepsHashes = {
-				coding-questions = "sha256-qge3Z50q70bjCRgYAnSezG3Jx4y64wvJYepp7511hAM=";
-				drawing-pad = "sha256-SbiwseLd9dhSBNDTbr9jfbr6zruoYH5pXUSb2I6roJY=";
+				coding-questions = "sha256-P92UdfHo557Ph2LtwY+HsmhVS8sofgH67UwUnMfrzwQ=";
+				drawing-pad = "sha256-UV+F94DtHiJPy0mcv75NCTCltdC1mDoReANdzzYKuG8=";
 				flashcards = "sha256-AGjSn0TFK8jx3VpgAROg9fjhZ7gT6CKBD6vr+FbZJKE=";
-				rich-code-blocks = "sha256-2wt84ICmHf7YywZzLQRVswMBg99OAp43nnt9tJZcupw=";
-				ui-showcase = "sha256-1Y1dMZIsM/EmInSd5HOFojDNHLAqrhn68bdON5V4Czw=";
+				rich-code-blocks = "sha256-tNs87f3ECVuT8gHW3bgUskQomA1NkwKMnDkKK10fqeg=";
+				ui-showcase = "sha256-vUnl/uhN+tsKCmbFKZv/OtzM1L6bom0DMNdizVb5iBA=";
 			};
 
 			mkPluginDeps =
@@ -80,7 +80,7 @@
 					};
 
 					nodejs = pkgs.nodejs_26;
-					npmDepsHash = "sha256-ink0rVziD1xk3dVq9ORWXIe03ISSlpDuBfXtzDBBNbA=";
+					npmDepsHash = "sha256-1PEsp+eOLl6DZ5XAWHLoWgOvQk1nNcxZHl/AqK+Rfqg=";
 					npmFlags = [ "--ignore-scripts" ];
 
 					env.NEXT_TELEMETRY_DISABLED = "1";

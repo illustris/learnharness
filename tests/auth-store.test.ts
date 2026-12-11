@@ -1,6 +1,6 @@
 /**
  * The AuthStore fs adapter (auth-keys wave, 2026-09-19) — flat {VAR: value}
- * map at config.AUTH_FILE. THIS FILE is the sole owner of its auth file:
+ * map at config.authFile(). THIS FILE is the sole owner of its auth file:
  * LH_AUTH_FILE is redirected to a fresh tmp dir BEFORE the first config
  * import (the seam is module-load-bound — data-dir-seam precedent), so no
  * hand-edited dev/desktop auth.json is ever touched.
@@ -24,7 +24,8 @@ process.env.LH_AUTH_FILE = path.join(TMP, "auth.json");
 const { authStore, readCustomAuth } = await import("../src/store/auth.ts");
 const { CUSTOM_AUTH_BINDING } = await import("../src/core/custom-provider-auth.ts");
 const { CUSTOM_PROVIDER } = await import("../src/core/auth-keys.ts");
-const { AUTH_FILE } = await import("../config.ts");
+const { authFile } = await import("../config.ts");
+const AUTH_FILE = authFile();
 const { isSensitivePath, resolveSourcePath } = await import("../src/agent/tools/fs-shared.ts");
 
 after(() => {

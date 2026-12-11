@@ -19,7 +19,8 @@ for (const directory of [a, b, data]) await fs.mkdir(directory, { recursive: tru
 await fs.writeFile(auth, "{}\n");
 await fs.writeFile(path.join(a, "notes.md"), "synthetic study\n");
 await fs.writeFile(path.join(b, "notes.md"), "synthetic other\n");
-const { SETTINGS_FILE } = await import("../config.ts");
+const { settingsFile } = await import("../config.ts");
+const SETTINGS_FILE = settingsFile();
 const { readFileAccessSettings, readSettings, writeSettings } = await import("../src/store/settings.ts");
 const { fileAccessPolicy, fileAccessConfigurationError } = await import("../src/server/file-access.ts");
 const { setFileAccessPolicy } = await import("../src/agent/tools/file-access.ts");

@@ -31,7 +31,7 @@ import { handleChatRequest } from "../src/server/chat-handler.ts";
 import { runningTurn } from "../src/server/turn-runs.ts";
 import { chatStore } from "../src/store/chats.ts";
 import { activeProblemOf, needsContinuation } from "../src/core/index.ts";
-import { PATHS } from "../config.ts";
+import {PATHS, userPaths } from "../config.ts";
 import { CONCLUDE_ACK_TEXT } from "../src/core/contracts/chat.ts";
 import type { LhMessage } from "../src/core/native-messages.ts";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
@@ -61,7 +61,7 @@ const createdChats: string[] = [];
 after(() => {
 	for (const id of createdChats) {
 		try {
-			fs.unlinkSync(path.join(PATHS.chats, `${id}.json`));
+			fs.unlinkSync(path.join(userPaths().chats, `${id}.json`));
 		} catch {
 			/* already gone */
 		}

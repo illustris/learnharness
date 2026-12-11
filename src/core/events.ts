@@ -70,39 +70,9 @@ export type ServerEvent<K extends ServerEventType = ServerEventType> = {
 }[K];
 
 export type ServerEventListener = (event: ServerEvent) => void;
-
-interface LhEventsGlobal {
-	__lhEventBus?: Set<ServerEventListener>;
-}
-
-/** The shared listener set — globalThis-backed so every Next module entry
- *  (and every layer) sees ONE bus. Ephemeral by design: a process restart
- *  drops the listeners with their connections; emitters never queue. */
-function listeners(): Set<ServerEventListener> {
-	const g = globalThis as typeof globalThis & LhEventsGlobal;
-	return (g.__lhEventBus ??= new Set());
-}
-
-/** Listen. Returns the unsubscribe function — the SSE route's cancel and
- *  any test cleanup call it; a dropped listener leaks nothing. */
-export function subscribe(listener: ServerEventListener): () => void {
-	const set = listeners();
-	set.add(listener);
-	return () => set.delete(listener);
-}
-
-/** Notify every listener. Zero subscribers is a no-op (no window open —
- *  the emission was for the stores' own bookkeeping anyway). One
- *  listener throwing must never break the others or the emitter: each
- *  call is isolated, the failure logged, the loop continues. */
-export function emit<K extends ServerEventType>(type: K, payload: ServerEvents[K]): void {
-	// Snapshot: a listener that unsubscribes (or subscribes) mid-emit must
-	// not mutate the set under iteration.
-	for (const listener of [...listeners()]) {
-		try {
-			listener({ type, ...payload } as ServerEvent);
-		} catch (err) {
-			console.error(`[events] listener failed on ${type}:`, err);
-		}
-	}
-}
+/**
+ * THE RUNTIME BUS lives in src/core/event-bus.ts (hosted multi-user wave):
+ * emit/subscribe now read the per-user scope, which needs node:async_hooks —
+ * and THIS file is re-exported by the browser-facing core barrel, so it must
+ * stay free of Node builtins. The vocabulary above is shared by both sides.
+ */

@@ -567,4 +567,37 @@ test("browser-only sign-in is disabled; foreground toolbar has no plan badge or 
  };
  fixture(connected(false)); await mount(<ModelControl />); assert.match(byTest("stats-model").textContent!, /gpt/i);
  assert(!document.body.textContent?.includes("Using ChatGPT plan")); assert(!document.body.textContent?.includes("Enable background use"));
+ // No managed flag in the response → the control stays fully usable (the default everywhere).
+ assert.equal((byTest("stats-model") as HTMLButtonElement).disabled, false);
+ assert.equal(document.querySelector('[data-testid="model-control"][data-managed]'), null);
+});
+
+test("ModelControl is disabled with the administrator's sentence when the operator reserves model selection", async () => {
+ let writes = 0;
+ globalThis.fetch = async (input, init) => {
+  const url = String(input);
+  if (url === "/api/models") return Response.json({ models: [], providers: [], slots: {}, defaults: {} });
+  if (url === "/api/settings") return Response.json({ settings: { models: { strong: { model: { provider: "chatgpt", id: "gpt-5" } } } }, modelSelectionManaged: true });
+  // Any model-selection write is counted and refused the way the server would.
+  if (init?.method === "PUT") { writes++; return Response.json({ error: "Model selection is managed by your administrator." }, { status: 403 }); }
+  throw new Error(`unexpected fixture request ${url}`);
+ };
+ await mount(<ModelControl />);
+ const model = byTest("stats-model") as HTMLButtonElement;
+ const thinking = byTest("stats-thinking") as HTMLButtonElement;
+ assert.equal(model.disabled, true, "the model pill is disabled");
+ assert.equal(thinking.disabled, true, "the thinking pill is disabled");
+ assert.equal(model.getAttribute("aria-disabled"), "true");
+ assert.equal(model.getAttribute("title"), "Model selection is managed by your administrator.");
+ assert.ok(byTest("model-control").hasAttribute("data-managed"));
+ // The pill still shows the effective (operator-provided) model — it is not blanked.
+ assert.match(model.textContent!, /gpt/i);
+ // Clicking cannot open a menu or start a write.
+ await click(model); await click(thinking);
+ assert.equal(writes, 0, "no model-selection write was attempted");
+ assert.equal(document.querySelector('[data-lh-menu]'), null, "no menu opened");
+ // The keyboard entry points are gated by the same flag (⌘K / ⇧⇥).
+ await act(async () => { window.dispatchEvent(new CustomEvent("lh:kbd-open-model-picker")); window.dispatchEvent(new CustomEvent("lh:kbd-cycle-thinking")); });
+ assert.equal(writes, 0, "the shortcuts cannot write either");
+ assert.equal(document.querySelector('[data-lh-menu]'), null, "and ⌘K cannot open the menu");
 });

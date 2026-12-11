@@ -30,7 +30,7 @@ it("Proxy excludes only the exact document endpoint, optional trailing slash and
 	]) assert.equal(proxyMatches(path), false, path);
 });
 
-it("Proxy retains API roots, siblings, endpoint lookalikes and all other API routes", () => {
+it("Proxy retains API roots, siblings, endpoint lookalikes and all other API routes; non-API lookalikes stay out", () => {
 	for (const path of [
 		"/api", "/api/", "/api?request=1", "/api/?request=1",
 		"/api/plugins", "/api/plugins/document-one", "/api/plugins/document-one/call",
@@ -39,9 +39,12 @@ it("Proxy retains API roots, siblings, endpoint lookalikes and all other API rou
 		"/api/plugins/document-one/other/documents/markdown", "/api/plugins/documents/markdown",
 		"/api/graph/import", "/api/events", "/api/chat", "/api/settings/models", "/api/chats/scratch/markdown",
 	]) assert.equal(proxyMatches(path), true, path);
-	for (const path of ["/", "/chat/new", "/apix", "/api-other/plugins/document-one/documents/markdown"]) {
+	for (const path of ["/apix", "/api-other/plugins/document-one/documents/markdown"]) {
 		assert.equal(proxyMatches(path), false, path);
 	}
+	// Pages are matched too since hosted mode gates them; the proxy function
+	// returns early for them outside hosted mode.
+	for (const path of ["/", "/chat/new"]) assert.equal(proxyMatches(path), true, path);
 });
 
 /** Use installed Next's real clone/finalize implementation, not a mock of its
@@ -157,7 +160,7 @@ it("document route authenticates ALL methods before params, transport/getHost, o
 			assert.equal(response.status, 403, method);
 			assert.equal(response.headers.get("Cache-Control"), "no-store", method);
 			assert.deepEqual(await response.json(), forbidden, method);
-			const proxyRefusal = proxy(new NextRequest(new URL("/api/settings", origin), { method, headers }));
+			const proxyRefusal = (await proxy(new NextRequest(new URL("/api/settings", origin), { method, headers })));
 			assert.equal(response.status, proxyRefusal.status, `${method}: same existing Proxy policy`);
 			assert.deepEqual(await proxyRefusal.json(), forbidden, method);
 			assert.equal(paramsAccesses, 0, method);

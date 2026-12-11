@@ -10,7 +10,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { beginTurn, endTurn, isTurnRunning } from "../src/server/turn-liveness.ts";
-import { subscribe, type ServerEvent } from "../src/core/events.ts";
+import { subscribe } from "../src/core/event-bus.ts";
+import { type ServerEvent  } from "../src/core/events.ts";
+
 import { rememberTurnFailure, settledTurnResponse } from "../src/server/turn-runs.ts";
 
 describe("turn liveness registry", () => {

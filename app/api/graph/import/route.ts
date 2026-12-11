@@ -20,16 +20,16 @@
  * healthy. The dock's chips + graph refetch track progress live through
  * /api/graph/status, as with session runs.
  */
-import { convertPdf, extraction, joinPages, NotesImportError, sourceDirectory } from "@/src/server";
+import { convertPdf, extraction, joinPages, NotesImportError, sourceDirectory, withUser } from "@/src/server";
 import { IMPORT_EXTENSIONS, MAX_IMPORT_BODY_BYTES, MAX_IMPORT_BYTES, UNSUPPORTED_TYPE_MESSAGE, validNotesPath } from "@/lib/notes-import-limits.ts";
 import { FormBodyLimitError, readBoundedFormData } from "@/lib/bounded-form-data.ts";
 import {
-	emit,
 	ModelsNotConfiguredError,
 	PROVIDER_KEY_MISSING_CODE,
 	ProviderKeyMissingError,
 	type EmissionStats,
 } from "@/src/core";
+import { emit } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
@@ -81,7 +81,7 @@ async function readNotesFile(file: File): Promise<NotesFile> {
 	}
 }
 
-export async function POST(request: Request) {
+async function POST_handler(request: Request) {
 	let form: FormData;
 	try {
 		form = await readBoundedFormData(request, MAX_IMPORT_BODY_BYTES);
@@ -143,3 +143,7 @@ export async function POST(request: Request) {
 	await Promise.all(workers);
 	return Response.json({ results });
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const POST = withUser(POST_handler);

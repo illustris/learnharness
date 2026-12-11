@@ -25,7 +25,9 @@
  * dismissal per chat (last write wins — there is one dock, one discard).
  */
 
-import { ChatInputError, dismissAppends, emit } from "../core";
+import { ChatInputError, dismissAppends } from "../core";
+import { emit } from "../core/event-bus.ts";
+import { scopedId } from "../core/user-context.ts";
 import { assertPluginQuestionInputAllowed } from "../core/input-events.ts";
 import { preparePluginQuestionDismissal, type PluginQuestionDismissInput } from "./plugin-questions.ts";
 import type { ChatStore } from "../core/ports.ts";
@@ -47,15 +49,17 @@ function registry(): Map<string, ParkedDismissal> {
 /** Park (or overwrite) the chat's dismissal intent. Called by the dismiss
  *  route when a turn owns the chat. */
 export function parkDismissal(chatId: string, input: ParkedDismissal): void {
-	registry().set(chatId, input);
+	const key = scopedId(chatId);
+	registry().set(key, input);
 }
 
 /** Take the chat's parked dismissal (removes it). Returns null when
  *  nothing is parked. */
 export function takeParkedDismissal(chatId: string): ParkedDismissal | null {
-	const parked = registry().get(chatId);
+	const key = scopedId(chatId);
+	const parked = registry().get(key);
 	if (parked === undefined) return null;
-	registry().delete(chatId);
+	registry().delete(key);
 	return parked;
 }
 

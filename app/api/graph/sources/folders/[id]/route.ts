@@ -1,5 +1,6 @@
-import { deleteFolderWithSessions, readOrganizationAction, SourceDeletionError, SourceOrganizationInputError } from "@/src/server";
-import { emit, type ChatDeleteMode } from "@/src/core";
+import { deleteFolderWithSessions, readOrganizationAction, SourceDeletionError, SourceOrganizationInputError, withUser } from "@/src/server";
+import type { ChatDeleteMode } from "@/src/core";
+import { emit } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
@@ -10,7 +11,7 @@ export const dynamic = "force-dynamic";
  * required, as is the scope the user reviewed (JSON body). A stale scope
  * returns 409 and requires a fresh confirmation; no records are deleted.
  */
-export async function DELETE(request: Request, { params }: { params: Promise<{ id: string }> }) {
+async function DELETE_handler(request: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
 	const mode = new URL(request.url).searchParams.get("mode") as ChatDeleteMode;
 	try { return Response.json({ ok: true, ...(await deleteFolderWithSessions(id, mode, await readOrganizationAction(request))) }); }
@@ -22,3 +23,7 @@ export async function DELETE(request: Request, { params }: { params: Promise<{ i
 		emit("sources-changed", {}); emit("chats-changed", {}); emit("activity-changed", {});
 	}
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const DELETE = withUser(DELETE_handler);

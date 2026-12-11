@@ -14,11 +14,24 @@
  * (core/settings-resolution.ts resolveSettings — browser-safe).
  */
 
-import { settingsStore, fileAccessConfigurationError } from "@/src/server";
+import { settingsStore, fileAccessConfigurationError, hostedMode, modelSelectionManaged, withUser } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+async function GET_handler() {
 	const fileAccessError = fileAccessConfigurationError();
-	return Response.json({ settings: settingsStore.readSettings(), ...(fileAccessError ? { fileAccessError } : {}) });
+	// Deployment facts the dialog needs (both are static for the process, never
+	// part of the user's record): hosted mode hides the learner-folder editor,
+	// and an operator policy with allowUserModels:false disables model selection.
+	const managed = modelSelectionManaged();
+	return Response.json({
+		settings: settingsStore.readSettings(),
+		...(fileAccessError ? { fileAccessError } : {}),
+		...(hostedMode() ? { fileAccessManaged: true } : {}),
+		...(managed ? { modelSelectionManaged: true } : {}),
+	});
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const GET = withUser(GET_handler);

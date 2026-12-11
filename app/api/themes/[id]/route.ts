@@ -6,11 +6,11 @@
  */
 
 import { isBuiltinThemeId } from "@/src/core";
-import { readSettingsRecord, themeStore, writeSettingsRecord } from "@/src/server";
+import { readSettingsRecord, themeStore, writeSettingsRecord, withUser } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-export async function DELETE(_request: Request, ctx: { params: Promise<{ id: string }> }) {
+async function DELETE_handler(_request: Request, ctx: { params: Promise<{ id: string }> }) {
 	const { id } = await ctx.params;
 	if (isBuiltinThemeId(id)) return Response.json({ error: `"${id}" is a built-in theme` }, { status: 400 });
 	const theme = themeStore.readTheme(id);
@@ -22,3 +22,7 @@ export async function DELETE(_request: Request, ctx: { params: Promise<{ id: str
 	}
 	return Response.json({ theme });
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const DELETE = withUser(DELETE_handler);

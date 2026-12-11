@@ -11,6 +11,12 @@ server; frontends execute in the application page, not an untrusted iframe. Elec
 renderer isolation and desktop HTTP credential boundaries remain in force, but the
 plugin API is not a filesystem/network sandbox or resource-isolation guarantee.
 
+When the application runs hosted for many signed-in users, each user has their
+own plugin host — packages, enablement and data — but plugin code a user installs
+still executes in the one shared server process, so plugin installation there is
+a privilege granted only to trusted users. (This document ships inside the plugin
+authoring bundle, so it deliberately does not link to the operator guide.)
+
 The host owns package identity/compatibility, enable state, lifetimes, native session
 contracts, persistence/admission and credential transport. Plugins own feature data,
 prompts, tools, presentation, algorithms and product policy. Official and externally

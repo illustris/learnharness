@@ -13,7 +13,7 @@
  * /auth/grant (their docs, token-based auth FAQ) — plain read/transcribe
  * keys return FORBIDDEN here.
  */
-import { keyValue } from "@/src/server";
+import { keyValue, withUser } from "@/src/server";
 
 /** Map an upstream Deepgram /auth/grant non-OK response to an actionable client message. */
 function formatTokenGrantError(status: number, detail: string): string {
@@ -26,7 +26,7 @@ function formatTokenGrantError(status: number, detail: string): string {
 	return `Deepgram token grant failed (${status}): ${detail.slice(0, 200)}`;
 }
 
-export async function GET() {
+async function GET_handler() {
 	const key = keyValue("DEEPGRAM_API_KEY");
 	if (!key) {
 		return Response.json(
@@ -57,3 +57,7 @@ export async function GET() {
 		return Response.json({ message: "Deepgram unreachable" }, { status: 502 });
 	}
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const GET = withUser(GET_handler);

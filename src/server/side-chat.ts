@@ -2,7 +2,8 @@
  * behind #451's floating companion. One thread per explanation/check segment.
  * Every main request captures new raw activity across all threads. Delivery
  * is append-only; a live helper never delays the teacher. */
-import { emit } from "../core/events.ts";
+import { emit } from "../core/event-bus.ts";
+import { scopedId } from "../core/user-context.ts";
 import type { ChatRecord, SideChatMessage, SideChatThread } from "../core/contracts.ts";
 import type { ChatStore } from "../core/ports.ts";
 import { failedOutputCallIds, newMessageId, userFacingTextOf } from "../core/native-messages.ts";
@@ -65,11 +66,12 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 	const announce = (chatId: string) => emit("side-chats-changed", { chatId });
 
 	function list(chatId: string) {
+		const scoped = scopedId(chatId);
 		const record = deps.chatStore.getChat(chatId);
 		if (!record) return null;
 		const answering: Record<string, string> = {};
 		for (const thread of record.sideChats ?? []) {
-			const run = runs.get(runKey(chatId, thread.id));
+			const run = runs.get(runKey(scoped, thread.id));
 			if (run) answering[thread.id] = run.text;
 		}
 		return { threads: record.sideChats ?? [], answering };
@@ -111,13 +113,15 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 	}
 
 	function watch(chatId: string, threadId: string): Response {
+		const scoped = scopedId(chatId);
 		const record = deps.chatStore.getChat(chatId);
 		if (!record) return Response.json({ error: "Unknown chat" }, { status: 404 });
 		const thread = record.sideChats?.find((entry) => entry.id === threadId);
-		return thread ? responseFor(chatId, thread, runs.get(runKey(chatId, threadId))) : Response.json({ error: "Unknown side conversation" }, { status: 404 });
+		return thread ? responseFor(chatId, thread, runs.get(runKey(scoped, threadId))) : Response.json({ error: "Unknown side conversation" }, { status: 404 });
 	}
 
 	async function ask(chatId: string, input: SideAskInput): Promise<Response> {
+		const scoped = scopedId(chatId);
 		await deps.beforeAsk?.(chatId);
 		const initial = deps.chatStore.getChat(chatId);
 		if (!initial) return Response.json({ error: "Unknown chat" }, { status: 404 });
@@ -150,7 +154,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 				}
 			}
 		}
-		const key = runKey(chatId, target.id);
+		const key = runKey(scoped, target.id);
 		const active = runs.get(key);
 		if (input.requestId && (active?.operationId === input.requestId || target.messages.some((message) => message.id === input.requestId || message.requestId === input.requestId))) {
 			return responseFor(chatId, target, active);
@@ -234,8 +238,9 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 	}
 
 	function snapshot(chatId: string): SideChatThread[] {
+		const scoped = scopedId(chatId);
 		return (deps.chatStore.getChat(chatId)?.sideChats ?? []).map((thread) => {
-			const run = runs.get(runKey(chatId, thread.id));
+			const run = runs.get(runKey(scoped, thread.id));
 			const messages = run ? [...thread.messages, {
 				id: run.answerId, role: "assistant" as const, text: run.text, at: run.updatedAt, model: run.model, pending: true,
 			}] : [...thread.messages];
@@ -253,15 +258,17 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 		announce(chatId); return found;
 	}
 	function stop(chatId: string, threadId: string): boolean {
-		const run = runs.get(runKey(chatId, threadId));
+		const scoped = scopedId(chatId);
+		const run = runs.get(runKey(scoped, threadId));
 		if (!run) return false;
 		run.controller.abort(); return true;
 	}
 	function stopAll(chatId: string): void {
-		for (const [key, run] of runs) if (key.startsWith(`${chatId}\u0000`)) run.controller.abort();
+		const scoped = scopedId(chatId);
+		for (const [key, run] of runs) if (key.startsWith(`${scoped}\u0000`)) run.controller.abort();
 	}
 	return { list, ask, watch, snapshot, setOpen, stop, stopAll,
-		settled: (chatId, threadId) => runs.get(runKey(chatId, threadId))?.settled ?? Promise.resolve() };
+		settled: (chatId, threadId) => runs.get(runKey(scopedId(chatId), threadId))?.settled ?? Promise.resolve() };
 }
 
 async function productionEngineFor(record: ChatRecord): Promise<SideEngine | Response> {

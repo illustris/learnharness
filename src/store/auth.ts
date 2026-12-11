@@ -1,6 +1,6 @@
 /**
  * The AuthStore adapter (auth-keys wave, 2026-09-19): the flat {VAR: value}
- * auth.json map at config.AUTH_FILE — the SAME file the Electron app has
+ * auth.json map at config.authFile() — the SAME file the Electron app has
  * always hand-edited (owner decision: option A — same file, env-located,
  * zero migration). 0600, atomic writes, hand-edits keep working (the file
  * is re-read from disk on every access).
@@ -17,7 +17,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { AUTH_FILE } from "../../config.ts";
+import { authFile } from "../../config.ts";
 import type { AuthStore } from "../core/ports.ts";
 import { CUSTOM_PROVIDER } from "../core/auth-keys.ts";
 import { CUSTOM_AUTH_BINDING, parseCustomAuthBinding, type CustomAuthBinding } from "../core/custom-provider-auth.ts";
@@ -34,7 +34,8 @@ export class AuthStorageError extends Error {
  * Confirm that the nearest existing parent is a usable directory, as for
  * the strict settings reader. */
 function authFileIsAbsent(): boolean {
-	let candidate = AUTH_FILE;
+	const file = authFile();
+	let candidate = file;
 	for (;;) {
 		try { fs.lstatSync(/* turbopackIgnore: true */ candidate); }
 		catch (error) {
@@ -44,7 +45,7 @@ function authFileIsAbsent(): boolean {
 			candidate = parent;
 			continue;
 		}
-		if (candidate === AUTH_FILE) return false;
+		if (candidate === file) return false;
 		try {
 			if (!fs.statSync(/* turbopackIgnore: true */ candidate).isDirectory()) return false;
 			fs.accessSync(/* turbopackIgnore: true */ candidate, fs.constants.R_OK | fs.constants.X_OK);
@@ -59,7 +60,7 @@ function authFileIsAbsent(): boolean {
 function readStoredMap(): Record<string, unknown> {
 	let text: string;
 	try {
-		text = fs.readFileSync(AUTH_FILE, "utf8");
+		text = fs.readFileSync(authFile(), "utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT" && authFileIsAbsent()) return {};
 		throw new AuthStorageError();
@@ -92,8 +93,8 @@ function readMap(): Record<string, string> {
  *  the mode never exists relaxed on the final path. */
 function writeMap(map: Record<string, unknown>): void {
 	try {
-		fs.mkdirSync(path.dirname(AUTH_FILE), { recursive: true });
-		writeFileAtomicSync(AUTH_FILE, `${JSON.stringify(map, null, "\t")}\n`, { mode: 0o600 });
+		fs.mkdirSync(path.dirname(authFile()), { recursive: true });
+		writeFileAtomicSync(authFile(), `${JSON.stringify(map, null, "\t")}\n`, { mode: 0o600 });
 	} catch (error) {
 		throw new AuthStorageError((error as NodeJS.ErrnoException).code);
 	}

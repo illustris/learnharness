@@ -17,9 +17,9 @@
  * Extraction abort is idempotent by design (aborting with nothing in
  * flight is success — the blob is gone either way) -> 200.
  */
-import { abortExtraction, abortJob, abortPluginWorkerActivity, abortTurn } from "@/src/server";
+import { abortExtraction, abortJob, abortPluginWorkerActivity, abortTurn, withUser } from "@/src/server";
 
-export async function POST(req: Request) {
+async function POST_handler(req: Request) {
 	let body: unknown;
 	try {
 		body = await req.json();
@@ -56,3 +56,7 @@ export async function POST(req: Request) {
 	abortExtraction(id);
 	return Response.json({ ok: true });
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const POST = withUser(POST_handler);

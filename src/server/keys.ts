@@ -62,6 +62,8 @@ import { CUSTOM_AUTH_BINDING } from "../core/custom-provider-auth.ts";
 // Shared HMR-stable provenance lets external CLIs exclude file-only injections
 // without importing this store-backed module into the agent layer.
 import { authEnvRecord as boot } from "../core/auth-env.ts";
+import { hostedMode } from "./hosted-config.ts";
+import { operatorEndpoint, operatorKeyPresent } from "./operator-models.ts";
 
 /** Ordinary writable key names. Custom auth writes must use the atomic
  * endpoint-binding seam, never the generic single-key API. */
@@ -91,6 +93,14 @@ export function envKeysIgnored(): boolean {
  * resurrects (its file entry is gone too).
  */
 export function initAuthEnv(): void {
+	// HOSTED MODE: many users share this process, and process.env is shared
+	// by all of them — a key saved by one user would serve every other
+	// user's turns. User keys are resolved per user instead, through the
+	// per-user pi-ai auth context (src/server/user-keys.ts); they are never
+	// reflected into the environment, and the environment is never read for
+	// them (keyValue below). Operator-owned names (Phase C) are the only ones
+	// that may legitimately live in the environment.
+	if (hostedMode()) return;
 	const record = boot();
 	const fileVars = Object.fromEntries(Object.entries(authStore.authVars()).filter(([name]) => name !== CUSTOM_AUTH_BINDING));
 	const managed = new Set<string>([
@@ -183,6 +193,9 @@ export function keyStatuses(): AuthKeyStatus[] {
  *  otherwise read env before any fill-gap ran). */
 export function keyValue(id: string): string | undefined {
 	if (id === CUSTOM_AUTH_BINDING) return undefined;
+	// HOSTED MODE: ONLY the calling user's file counts (see initAuthEnv) —
+	// process.env belongs to the operator, never to a user's BYOK key.
+	if (hostedMode()) return authStore.authVars()[id];
 	// The fresh-user switch: ONLY the file store counts (belt-and-
 	// suspenders — the boot deletion already emptied the env; this guards
 	// any env key reintroduced after boot).
@@ -202,6 +215,11 @@ export function providerKeyPresent(provider: string): boolean {
 	// Consulted at admission, not inside already-running agent loops.
 	if (provider === CLAUDE_CODE_PROVIDER) return claudeCodeAvailable();
 	if (isSubscriptionProvider(provider)) return subscriptionConnected(provider);
+	// An OPERATOR endpoint (hosted mode): present exactly when the operator's
+	// key is in the environment. Decided BEFORE the unknown-provider default
+	// below, which would otherwise report a misconfigured endpoint as ready.
+	const operator = operatorEndpoint(provider);
+	if (operator) return operatorKeyPresent(operator);
 	const info = MODEL_PROVIDER_KEYS.find((p) => p.id === provider);
 	return !info || keyValue(info.envVar) !== undefined || (info.legacyEnvVar !== undefined && keyValue(info.legacyEnvVar) !== undefined);
 }
@@ -218,8 +236,9 @@ export function saveKey(id: string, value: string): { ok: true; status: AuthKeyS
 	if (!shape.ok) return { ok: false, error: shape.error };
 	const trimmed = value.trim();
 	authStore.setAuthVar(id, trimmed);
+	// HOSTED MODE: the user's file is the whole truth — never the shared env.
 	const record = boot();
-	if (!record.realEnv.has(id)) {
+	if (!hostedMode() && !record.realEnv.has(id)) {
 		process.env[id] = trimmed;
 		record.fillGap.add(id);
 	}
@@ -236,7 +255,7 @@ export function deleteKey(id: string): AuthKeyStatus {
 	if (id === CUSTOM_PROVIDER.envVar || id === CUSTOM_AUTH_BINDING) throw new Error("Use the custom endpoint editor");
 	authStore.deleteAuthVar(id);
 	const record = boot();
-	if (record.fillGap.has(id) && !record.realEnv.has(id)) {
+	if (!hostedMode() && record.fillGap.has(id) && !record.realEnv.has(id)) {
 		delete process.env[id];
 		record.fillGap.delete(id);
 	}

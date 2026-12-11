@@ -5,26 +5,23 @@
  * local servers work via a placeholder key resolved at request time.
  */
 
-import { createProvider, type Api, type Model, type Provider } from "@earendil-works/pi-ai";
-import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { configureProviderSource, piModels } from "../agent/models.ts";
 import { readSettings } from "../store/settings.ts";
+// Moved into the agent layer (hosted multi-user wave) so operator endpoints can
+// reuse the mapping; re-exported here so every existing importer is unchanged.
+export { buildOpenAiCompatibleProvider, toPiModel, KEYLESS_PLACEHOLDER } from "../agent/openai-compatible.ts";
+import { buildOpenAiCompatibleProvider } from "../agent/openai-compatible.ts";
 import { CustomBodyLimitError, readBoundedJson } from "./custom-provider-body.ts";
 import { CUSTOM_PROVIDER } from "../core/auth-keys.ts";
 import { customBindingMatches } from "../core/custom-provider-auth.ts";
 import { customAuthState, customKeyAuthorized } from "./custom-provider-auth.ts";
 import {
-	CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW,
-	CUSTOM_MODEL_DEFAULT_MAX_TOKENS,
 	customProviderUsable,
 	normalizeBaseUrl,
 	type CustomModel,
-	type CustomModelOverride,
 } from "../core/settings.ts";
 
 
-/** Placeholder bearer for keyless endpoints (the OpenAI client needs *a* key). */
-const KEYLESS_PLACEHOLDER = "not-needed";
 
 /** Narrow an unknown to a plain object (not null, not an array). */
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -57,58 +54,6 @@ export function customProviderAvailable(): boolean {
 	return piModels().getProvider(CUSTOM_PROVIDER.id) !== undefined;
 }
 
-/** Map a discovered model to a pi-ai entry: image→input, reasoning→thinking
- *  levels, context/maxTokens→limits. Resolution ladder (owner, 2026-10-27):
- *  the user's pin wins, then the endpoint's own metadata, then the compiled
- *  default — a local server that says nothing (or says 8k) can be corrected.
- *  baseUrl is stamped per-model. */
-function toPiModel(
-	model: CustomModel,
-	baseUrl: string,
-	overrides: Record<string, CustomModelOverride>,
-): Model<Api> {
-	const pin = overrides[model.id];
-	return {
-		id: model.id,
-		name: model.id,
-		api: "openai-completions",
-		provider: CUSTOM_PROVIDER.id,
-		baseUrl,
-		// Pin wins; else detected from the endpoint's metadata (see
-		// detectReasoning). true makes pi-ai offer the standard levels and send
-		// reasoning_effort on the wire; no thinkingLevelMap → the default
-		// off/minimal/low/medium/high set.
-		reasoning: pin?.reasoning ?? Boolean(model.reasoning),
-		input: model.image ? ["text", "image"] : ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: pin?.context ?? model.context ?? CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW,
-		maxTokens: pin?.maxTokens ?? model.maxTokens ?? CUSTOM_MODEL_DEFAULT_MAX_TOKENS,
-		type: "chat",
-	};
-}
-
-/** Build an OpenAI-compatible provider from parts. baseUrl must be normalized. */
-export function buildOpenAiCompatibleProvider(input: {
-	baseUrl: string;
-	models: readonly CustomModel[];
-	/** User pins by model id (see CustomModelOverride) — absent = none. */
-	overrides?: Record<string, CustomModelOverride>;
-	/** Already resolved for this publication; absent means explicit keyless. */
-	apiKey?: string;
-}): Provider<Api> {
-	const overrides = input.overrides ?? {};
-	return createProvider<Api>({
-		id: CUSTOM_PROVIDER.id,
-		name: CUSTOM_PROVIDER.label,
-		baseUrl: input.baseUrl,
-		auth: { apiKey: {
-			name: `${CUSTOM_PROVIDER.label} API key`,
-			resolve: async () => ({ auth: { apiKey: input.apiKey ?? KEYLESS_PLACEHOLDER }, source: input.apiKey ? CUSTOM_PROVIDER.envVar : "keyless" }),
-		} },
-		models: input.models.map((m) => toPiModel(m, input.baseUrl, overrides)),
-		api: openAICompletionsApi(),
-	});
-}
 
 /** Re-sync the provider into piModels() (idempotent): usable → rebuild;
  *  not usable → remove. Never throws. */

@@ -1,6 +1,6 @@
 /**
  * Server-side persistence for THE user settings record (settings-storage
- * wave, 2026-09-19): data/settings.json (config.SETTINGS_FILE), under the
+ * wave, 2026-09-19): data/settings.json (config.settingsFile()), under the
  * LH_DATA_DIR seam — read-modify-write, NOT a ledger. Non-secret product
  * preferences only; secrets stay in auth.json / .env.local.
  *
@@ -19,7 +19,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { SETTINGS_FILE } from "../../config.ts";
+import { settingsFile } from "../../config.ts";
 import {
 	sanitizeUserSettings,
 	type UserSettings,
@@ -50,7 +50,8 @@ function fileAccessFromRecord(raw: unknown): FileAccessSettingsResult {
 /** ENOENT from a dangling settings/ancestor symlink is NOT first boot.
  * Find the nearest existing entry and verify its directory is usable. */
 function settingsAreAbsent(): boolean {
-	let candidate = SETTINGS_FILE;
+	const file = settingsFile();
+	let candidate = file;
 	for (;;) {
 		try { fs.lstatSync(/* turbopackIgnore: true */ candidate); }
 		catch (error) {
@@ -60,7 +61,7 @@ function settingsAreAbsent(): boolean {
 			candidate = parent;
 			continue;
 		}
-		if (candidate === SETTINGS_FILE) return false;
+		if (candidate === file) return false;
 		try {
 			if (!fs.statSync(/* turbopackIgnore: true */ candidate).isDirectory()) return false;
 			fs.accessSync(/* turbopackIgnore: true */ candidate, fs.constants.R_OK | fs.constants.X_OK);
@@ -71,7 +72,7 @@ function settingsAreAbsent(): boolean {
 
 export function readFileAccessSettings(): FileAccessSettingsResult {
 	let raw: string;
-	try { raw = fs.readFileSync(SETTINGS_FILE, "utf-8"); }
+	try { raw = fs.readFileSync(settingsFile(), "utf-8"); }
 	catch (error) {
 		return (error as NodeJS.ErrnoException).code === "ENOENT" && settingsAreAbsent()
 			? { ok: true, settings: { restricted: false, folders: [] } }
@@ -86,7 +87,7 @@ export function readFileAccessSettings(): FileAccessSettingsResult {
 export function readSettings(): UserSettings | null {
 	let raw: string;
 	try {
-		raw = fs.readFileSync(SETTINGS_FILE, "utf-8");
+		raw = fs.readFileSync(settingsFile(), "utf-8");
 	} catch {
 		return null; // no settings.json yet — first boot, all factory defaults
 	}
@@ -119,8 +120,8 @@ export function writeSettings(raw: unknown): UserSettings {
 		// the write explicitly supplies a valid file-access preference.
 		settings.agent = { ...settings.agent, fileAccess: { restricted: true, folders: [] } };
 	}
-	fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true });
-	writeFileAtomicSync(SETTINGS_FILE, JSON.stringify(settings, null, "\t"), { allowInPlaceFallback: true });
+	fs.mkdirSync(path.dirname(settingsFile()), { recursive: true });
+	writeFileAtomicSync(settingsFile(), JSON.stringify(settings, null, "\t"), { allowInPlaceFallback: true });
 	return settings;
 }
 

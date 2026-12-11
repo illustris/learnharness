@@ -3,11 +3,11 @@
  * after reload); PATCH changes window visibility. Closing never deletes it.
  */
 import { parseSideOpenInput, SideChatInputError } from "@/src/core";
-import { sideChats } from "@/src/server";
+import { sideChats, withUser } from "@/src/server";
 
 type Ctx = { params: Promise<{ id: string; threadId: string }> };
 
-export async function PATCH(request: Request, ctx: Ctx): Promise<Response> {
+async function PATCH_handler(request: Request, ctx: Ctx): Promise<Response> {
 	const { id, threadId } = await ctx.params;
 	let open: boolean;
 	try {
@@ -22,7 +22,12 @@ export async function PATCH(request: Request, ctx: Ctx): Promise<Response> {
 	return Response.json({ thread: result });
 }
 
-export async function GET(_req: Request, ctx: Ctx): Promise<Response> {
+async function GET_handler(_req: Request, ctx: Ctx): Promise<Response> {
 	const { id, threadId } = await ctx.params;
 	return sideChats.watch(id, threadId);
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const GET = withUser(GET_handler);
+export const PATCH = withUser(PATCH_handler);

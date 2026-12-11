@@ -1,6 +1,6 @@
 /** Child-process fixture: owned profile only; every upstream fetch is synthetic. */
 import fs from "node:fs";
-import { AUTH_FILE, SETTINGS_FILE } from "../../config.ts";
+import { authFile, settingsFile } from "../../config.ts";
 const [mode, action = "key", fault = "none"] = process.argv.slice(2);
 const requests: { url: string; authorization: string | null }[] = [];
 globalThis.fetch = async (url, init) => {
@@ -12,19 +12,19 @@ const rename = fs.renameSync;
 const read = fs.readFileSync;
 let authRenames = 0;
 fs.renameSync = (...args: Parameters<typeof rename>) => {
-	if (args[1] === AUTH_FILE) {
+	if (args[1] === authFile()) {
 		authRenames++;
 		if (fault === "auth-before-rename" || (fault === "double-io" && authRenames > 1)) throw new Error("fixture auth I/O failure");
 		rename(...args);
 		if (fault === "after-auth") process.exit(77);
 		return;
 	}
-	if (args[1] === SETTINGS_FILE && fault === "double-io") throw new Error("fixture settings I/O failure");
-	if (args[1] === SETTINGS_FILE && fault === "settings-landed") { rename(...args); throw new Error("fixture ambiguous settings completion"); }
+	if (args[1] === settingsFile() && fault === "double-io") throw new Error("fixture settings I/O failure");
+	if (args[1] === settingsFile() && fault === "settings-landed") { rename(...args); throw new Error("fixture ambiguous settings completion"); }
 	return rename(...args);
 };
 fs.readFileSync = ((...args: Parameters<typeof read>) => {
-	if (args[0] === AUTH_FILE && fault === "unreadable") throw Object.assign(new Error("fixture unreadable auth"), { code: "EACCES" });
+	if (args[0] === authFile() && fault === "unreadable") throw Object.assign(new Error("fixture unreadable auth"), { code: "EACCES" });
 	return read(...args);
 }) as typeof read;
 await import("../../src/server/keys.ts");
@@ -41,7 +41,7 @@ if (mode === "inspect") {
 	console.log(JSON.stringify({ enabled, reason, requests, statusIds: keyStatuses().map(row => row.id), metadataInEnv: process.env.__learnharness_custom_provider_binding !== undefined }));
 } else {
 	const route = await import("../../app/api/custom-provider/route.ts");
-	const get = route.GET(new Request("http://localhost/api/custom-provider"));
+	const get = await route.GET(new Request("http://localhost/api/custom-provider"));
 	const payload = action === "keyless" ? { baseUrl: "http://second.invalid/v1", authMode: "keyless" }
 		: action === "envMove" ? { baseUrl: "http://second.invalid/v1", authMode: "apiKey", reuseKey: true }
 		: action === "reuse" ? { baseUrl: "http://first.invalid/v1", authMode: "apiKey", reuseKey: true }

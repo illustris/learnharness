@@ -31,29 +31,14 @@
  */
 
 import { isBuiltinThemeId, type AgentSettings, type AppearanceSettings, type ChatSettings, type ModelsSettings } from "@/src/core";
-import {
-	SETTINGS_SECTIONS,
-	allSegmentPaths,
-	clampChatLevel,
-	clampModelsLevels,
-	effectiveSettings,
-	fileAccessConfigurationError,
-	promptOverrides,
-	readSettingsRecord,
-	refreshWorkerRequestAdmission,
-	themeStore,
-	validateChatSettings,
-	validateModelsSettings,
-	writeSettingsRecord,
-	type SettingsBodyResult,
-} from "@/src/server";
+import { SETTINGS_SECTIONS, allSegmentPaths, clampChatLevel, clampModelsLevels, effectiveSettings, fileAccessConfigurationError, modelSelectionRefusal, promptOverrides, readSettingsRecord, refreshWorkerRequestAdmission, themeStore, validateChatSettings, validateModelsSettings, writeSettingsRecord, type SettingsBodyResult, withUser } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
 /** One parser, result type erased to the common envelope. */
 type AnySectionParser = (body: unknown) => SettingsBodyResult<unknown>;
 
-export async function PUT(request: Request, ctx: { params: Promise<{ section: string }> }) {
+async function PUT_handler(request: Request, ctx: { params: Promise<{ section: string }> }) {
 	const { section } = await ctx.params;
 	const parser = (SETTINGS_SECTIONS as Record<string, AnySectionParser>)[section];
 	if (!parser) {
@@ -61,6 +46,12 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 			{ error: `unknown settings section "${section}"`, supported: Object.keys(SETTINGS_SECTIONS) },
 			{ status: 404 },
 		);
+	}
+	// Hosted mode: the operator may reserve model selection for themselves
+	// (allowUserModels: false). Refused before the body is even read.
+	if (section === "models") {
+		const refused = modelSelectionRefusal();
+		if (refused) return refused;
 	}
 	const body = await request.json().catch(() => null);
 	const parsed = parser(body);
@@ -151,3 +142,7 @@ export async function PUT(request: Request, ctx: { params: Promise<{ section: st
 	const fileAccessError = fileAccessConfigurationError();
 	return Response.json({ settings: stored, ...(fileAccessError ? { fileAccessError } : {}) });
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const PUT = withUser(PUT_handler);

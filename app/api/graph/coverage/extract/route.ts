@@ -10,16 +10,11 @@
  * in session coverage.
  */
 import { ModelsNotConfiguredError, ProviderKeyMissingError } from "@/src/core";
-import {
-	extraction,
-	ExtractionStageUnavailableError,
-	formatExtractionError,
-	getChat,
-} from "@/src/server";
+import { extraction, ExtractionStageUnavailableError, formatExtractionError, getChat, withUser } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-export async function POST(request: Request) {
+async function POST_handler(request: Request) {
 	let body: unknown;
 	try {
 		body = await request.json();
@@ -71,3 +66,7 @@ export async function POST(request: Request) {
 		return Response.json({ error: formatExtractionError(err) }, { status: 503 });
 	}
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const POST = withUser(POST_handler);

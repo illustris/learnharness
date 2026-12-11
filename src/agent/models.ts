@@ -3,6 +3,7 @@ import {
 	createModels,
 	getSupportedThinkingLevels,
 	type Api,
+	type AuthContext,
 	type CacheRetention,
 	type Model,
 	type Models,
@@ -25,7 +26,10 @@ import { createClaudeCodeProvider } from "./claude-code/provider.ts";
 import { streamClaudeCode } from "./claude-code/stream.ts";
 import { nativeSubscriptionId, nativeSubscriptionModel } from "./subscription-bridge.ts";
 import { nativeSubscriptionStream } from "./subscription-stream.ts";
-import { liteLLMProvider, refreshLiteLLMModels } from "./litellm.ts";
+import { createLiteLLMProvider, liteLLMProvider, refreshLiteLLMModels } from "./litellm.ts";
+import { buildOpenAiCompatibleProvider } from "./openai-compatible.ts";
+import { normalizeBaseUrl } from "../core/settings.ts";
+import type { OperatorModels } from "../core/operator-models.ts";
 
 /** App identity is immutable and shared by Models and every native Agent.
  * Agent's default Pi attribution otherwise overrides the Models identity. */
@@ -81,12 +85,34 @@ function withCatalogOverlay(provider: Provider): Provider {
 	};
 }
 
-let collection: ReturnType<typeof createModels> | undefined;
+/** The process-wide pi-ai Models collection for the LEGACY single-user path
+ *  (desktop / dev / tests: no hosted user in scope). */
+let collection: MutableModels | undefined;
 interface ProviderSource {
 	sync(models: MutableModels): void;
 	isCustom(id: string): boolean;
 }
 let providerSource: ProviderSource | undefined;
+
+/** How to build one user's collection (injected by the server — the agent
+ *  layer never reads the key store). `currentUserTag()` is undefined outside
+ *  hosted mode, which selects the single legacy collection. */
+interface UserAuthSource {
+	currentUserTag(): string | undefined;
+	build(userTag: string): AuthContext;
+}
+let userAuthSource: UserAuthSource | undefined;
+export function configureUserAuthContext(source: UserAuthSource): void {
+	userAuthSource = source;
+}
+/** One collection PER USER, on globalThis (the repo's singleton idiom: every
+ *  separately compiled Next entry sees the same map). A user's collection
+ *  carries that user's auth context, so their keys serve only their turns. */
+interface UserCollectionsGlobal { __lhUserModels?: Map<string, MutableModels> }
+function userCollections(): Map<string, MutableModels> {
+	const g = globalThis as typeof globalThis & UserCollectionsGlobal;
+	return (g.__lhUserModels ??= new Map());
+}
 
 /** Configuration IO is injected by the server; the agent never imports stores. */
 export function configureProviderSource(source: ProviderSource): void {
@@ -100,37 +126,98 @@ export function configureProviderSource(source: ProviderSource): void {
 	providerSource = source;
 }
 
-/** The process-wide pi-ai Models collection — EVERY builtin provider's
- *  catalog (model slots wave, 2026-09-20): engines and the picker resolve
- *  against all of pi-ai's per-provider catalogs, so a settings slot can pin
- *  any native model id. Auth is resolved per request by pi-ai itself from
- *  the environment (the keys seam reflects file-saved keys into env), and
- *  a provider with no key simply fails its stream with "not configured" —
- *  honest, late, and unreachable through the picker, which gates on
- *  keyPresent. */
-export function piModels() {
-	if (!collection) {
-		collection = createModels({ identity: APP_IDENTITY });
-		for (const provider of builtinProviders()) {
-			// Keep the native Bedrock implementation reachable by standalone tracing.
-			// Pi's default Node-only loader hides this import from bundlers. Only
-			// replace its lazy forwarding; preserve the native factory's auth/catalog.
-			collection.setProvider(withCatalogOverlay(provider.id === "amazon-bedrock"
-				? { ...provider, ...lazyApi(() => import("@earendil-works/pi-ai/api/bedrock-converse-stream")) }
-				: provider));
-		}
-		collection.setProvider(createClaudeCodeProvider(streamClaudeCode));
-		// App-registered providers (LiteLLM when LITELLM_BASE_URL is set). Its
-		// catalog is fetched from the proxy; start that now so background jobs
-		// that run before the first /api/models call can resolve their models.
-		const litellm = liteLLMProvider();
-		if (litellm) {
-			collection.setProvider(litellm);
-			void refreshLiteLLMModels(collection);
-		}
+/** The operator's shared-inference policy (injected by the server — the agent
+ *  layer never reads the file). null = none: pure BYOK. */
+let operatorPolicy: (() => OperatorModels | null) | undefined;
+export function configureOperatorModels(policy: () => OperatorModels | null): void {
+	operatorPolicy = policy;
+}
+
+/**
+ * Operator endpoints, built once and shared by every user's collection: the
+ * policy and the operator's environment do not vary per user, so the only
+ * memo needed is on the policy object's identity. NOT registered through
+ * configureProviderSource — that path deletes custom providers and re-reads
+ * ONE user's settings on every sync.
+ */
+let operatorProviders: { policy: OperatorModels; providers: Provider[] } | undefined;
+function operatorProvidersFor(policy: OperatorModels | null): Provider[] {
+	if (!policy) return [];
+	if (operatorProviders?.policy !== policy) {
+		operatorProviders = { policy, providers: policy.endpoints.map((endpoint) => {
+			if (endpoint.type === "litellm") return createLiteLLMProvider({ id: endpoint.id, label: endpoint.label, baseUrl: endpoint.baseUrl, apiKeyEnv: endpoint.apiKeyEnv });
+			const models = endpoint.models ?? [];
+			return buildOpenAiCompatibleProvider({
+				baseUrl: normalizeBaseUrl(endpoint.baseUrl),
+				models,
+				apiKeyEnv: endpoint.apiKeyEnv,
+				options: {
+					providerId: endpoint.id,
+					label: endpoint.label,
+					cost: Object.fromEntries(models.filter((m) => m.cost).map((m) => [m.id, m.cost!])),
+				},
+			});
+		}) };
 	}
-	providerSource?.sync(collection);
-	return collection;
+	return operatorProviders.providers;
+}
+
+/** Build a fresh collection with every provider registered (the one-time
+ *  init body, shared by the legacy and the per-user paths). */
+function buildCollection(authContext?: AuthContext): MutableModels {
+	const built = createModels({ identity: APP_IDENTITY, ...(authContext ? { authContext } : {}) });
+	const operator = operatorPolicy?.() ?? null;
+	for (const provider of builtinProviders()) {
+		// Keep the native Bedrock implementation reachable by standalone tracing.
+		// Pi's default Node-only loader hides this import from bundlers. Only
+		// replace its lazy forwarding; preserve the native factory's auth/catalog.
+		built.setProvider(withCatalogOverlay(provider.id === "amazon-bedrock"
+			? { ...provider, ...lazyApi(() => import("@earendil-works/pi-ai/api/bedrock-converse-stream")) }
+			: provider));
+	}
+	built.setProvider(createClaudeCodeProvider(streamClaudeCode));
+	// App-registered providers (LiteLLM when LITELLM_BASE_URL is set). Its
+	// catalog is fetched from the proxy; start that now so background jobs
+	// that run before the first /api/models call can resolve their models.
+	const litellm = liteLLMProvider();
+	if (litellm) {
+		built.setProvider(litellm);
+		void refreshLiteLLMModels(built);
+	}
+	// Operator endpoints LAST, so they are the final word for their own ids.
+	// (The policy's validator refuses ids that collide with builtins, so this
+	// order never shadows one.)
+	for (const provider of operatorProvidersFor(operator)) built.setProvider(provider);
+	return built;
+}
+
+/** The pi-ai Models collection — EVERY builtin provider's catalog (model
+ *  slots wave, 2026-09-20): engines and the picker resolve against all of
+ *  pi-ai's per-provider catalogs, so a settings slot can pin any native
+ *  model id.
+ *
+ *  HOSTED MODE: the CALLING user's collection, with that user's auth context
+ *  — their keys resolve from their own auth.json and are invisible to every
+ *  other user. Outside hosted mode (or with no user in scope) this is the
+ *  single process-wide collection, resolved from the environment exactly as
+ *  before. A provider with no key simply fails its stream with "not
+ *  configured" — honest, late, and unreachable through the picker, which
+ *  gates on keyPresent. */
+export function piModels(): MutableModels {
+	const userTag = userAuthSource?.currentUserTag();
+	if (userTag === undefined) {
+		collection ??= buildCollection();
+		providerSource?.sync(collection);
+		return collection;
+	}
+	const collections = userCollections();
+	let userCollection = collections.get(userTag);
+	if (!userCollection) {
+		userCollection = buildCollection(userAuthSource!.build(userTag));
+		collections.set(userTag, userCollection);
+	}
+	providerSource?.sync(userCollection);
+	return userCollection;
 }
 
 /** OpenRouter API key (BYOK); tests never read this — they inject engines. */

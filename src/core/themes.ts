@@ -6,7 +6,7 @@
  *
  * A theme is 12 hex colors plus the variant it renders as (dark/light).
  * Built-in presets live here; custom ones are JSON files under
- * config.THEMES_DIR (the ThemeStore port). The settings record names the
+ * config.themesDir() (the ThemeStore port). The settings record names the
  * active theme by id and carries per-color OVERRIDES that survive every
  * theme switch (owner ruling: losing user config is worse than an odd
  * combination).

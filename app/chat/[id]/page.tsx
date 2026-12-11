@@ -1,11 +1,12 @@
 import { notFound } from "next/navigation";
 import { Chat } from "@/components/chat";
-import { slotsConfigured } from "@/src/core";
-import { compactionInFlight, getChat, isTurnRunning, readSettingsRecord, turnFailure } from "@/src/server";
+import { compactionInFlight, effectiveSlotsConfigured, getChat, isTurnRunning, turnFailure, withUserPage } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-export default async function ChatPage({
+// Every read below is user data (the chat record, the settings record, and
+// the turn/compaction registries, which are keyed per user) — hence the scope.
+export default withUserPage(async function ChatPage({
 	params,
 	searchParams,
 }: {
@@ -15,10 +16,9 @@ export default async function ChatPage({
 	const [{ id }, { prompt }] = await Promise.all([params, searchParams]);
 	const chat = getChat(id);
 	if (!chat) notFound();
-	// The persistent setup CTA's seed (BYOK, owner 2026-09-22): slotsConfigured
-	// over the settings record, server-read — the same gate home/new read. The
-	// server's 503 stays the truth; this only decides whether the pill rides.
-	const record = readSettingsRecord();
+	// The persistent setup CTA's seed: effectiveSlotsConfigured() counts the
+	// operator's slots too (hosted mode); home/new read the same effective view.
+	// The server's 503 stays the truth; this only decides whether the pill rides.
 	return (
 		<Chat
 			key={chat.id}
@@ -26,11 +26,11 @@ export default async function ChatPage({
 			title={chat.title}
 			kind={chat.kind ?? "teach"}
 			// Wave D: the record IS native agent history — the client view is
-				// derived app-side (core/view.ts projectView; GET serves the same
-				// native messages).
-				initialMessages={chat.messages}
+			// derived app-side (core/view.ts projectView; GET serves the same
+			// native messages).
+			initialMessages={chat.messages}
 			initialError={turnFailure(chat.id)}
-			initialConfigured={slotsConfigured(record?.models)}
+			initialConfigured={effectiveSlotsConfigured()}
 			initialPrompt={prompt}
 			// A teacher turn that outlived its client: the remounted view must
 			// attach (busy shimmer + poll), never resurrect the stale record.
@@ -38,4 +38,4 @@ export default async function ChatPage({
 			initiallyCompacting={compactionInFlight(chat.id)}
 		/>
 	);
-}
+});

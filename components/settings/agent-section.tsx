@@ -364,6 +364,9 @@ function MenuTrigger({
 export function AgentSection({
 	agent,
 	fileAccessError,
+	/** Hosted mode: the operator owns file access (LH_HOSTED_FOLDERS); the
+	 *  per-user editor is replaced by a notice. */
+	fileAccessManaged = false,
 	models,
 	graph,
 	compaction,
@@ -374,6 +377,7 @@ export function AgentSection({
 }: {
 	agent: AgentSettings | undefined;
 	fileAccessError?: string | null;
+	fileAccessManaged?: boolean;
 	/** The `models` section (slot pins — engine-level, PUT /api/settings/models). */
 	models: ModelsSettings | undefined;
 	/** The `graph` section — READ ONLY here: the graphTools row composes its
@@ -833,7 +837,14 @@ export function AgentSection({
 						/>
 					</SettingsRow>
 				))}
-				{(() => {
+				{fileAccessManaged ? (
+					/* Hosted mode: the operator owns learner-source folders
+					   (LH_HOSTED_FOLDERS); a per-user editor would be ignored by the
+					   server anyway, so say so instead of offering a dead control. */
+					<SettingsRow label="File access" hint="Managed by your administrator. Ask them to add a folder if you need one.">
+						<p data-testid="file-access-managed" className="text-xs text-muted-foreground">Managed by your administrator</p>
+					</SettingsRow>
+				) : (() => {
 					const folders = agent?.fileAccess?.folders ?? [];
 					const restricted = Boolean(fileAccessError) || agent?.fileAccess?.restricted === true;
 					const effectiveAgent = fileAccessError ? { ...agent, fileAccess: { restricted: true, folders } } : agent;

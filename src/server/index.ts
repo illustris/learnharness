@@ -66,3 +66,16 @@ export { claudeCodeInstallationResponse } from "./claude-code.ts";
 // No import side effects; the boot sync lives in stores.ts.
 export * from "./custom-provider.ts";
 export { customProviderGet, customProviderMutation } from "./custom-provider-http.ts";
+
+// Hosted mode (multi-user wave): the auth routes' handlers, the identity
+// seam every route/page enters, and the per-route wrapper. Importing these
+// has no side effects; hosted mode is decided per request from the env.
+// The runtime event bus (per-user filtered) — server-side only. The event
+// VOCABULARY (types, SERVER_EVENT_TYPES) stays in the browser-safe core barrel.
+export { emit, subscribe } from "../core/event-bus.ts";
+export { hostedMode } from "./hosted-config.ts";
+// The operator model policy (hosted mode): the loader, the model-selection
+// guard for the routes, and the operator-key presence helpers.
+export { loadOperatorModels, modelSelectionManaged, modelSelectionRefusal, operatorEndpoint, operatorKeyPresent, MODEL_SELECTION_MANAGED } from "./operator-models.ts";
+export { hostedAuthLogin, hostedAuthCallback, hostedAuthLogout } from "./hosted-auth.ts";
+export { currentUser, requestUser, runAs, sessionResponse, withUser, withUserPage, NOT_SIGNED_IN, type RequestUser } from "./request-user.ts";

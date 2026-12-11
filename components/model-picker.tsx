@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { MODEL_SELECTION_MANAGED } from "@/src/core";
 import type { ChatSettings, ModelCatalogEntry, ModelCatalogResponse, ModelsSettings, UserSettings } from "@/src/core";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { prettyModel } from "@/components/usage-format";
@@ -48,6 +49,11 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 	const [session, setSession] = useState<{ settings?: ChatSettings }>();
 	const [open, setOpen] = useState<"model" | "thinking" | null>(null);
 	const [error, setError] = useState<string | null>(null);
+	/** Hosted mode: the operator reserved model selection (allowUserModels:
+	 *  false). A deployment fact read from /api/settings — never part of the
+	 *  record — so the control is honestly disabled instead of letting the user
+	 *  pick something the server will refuse. */
+	const [managed, setManaged] = useState(false);
 	const containerRef = useRef<HTMLDivElement>(null);
 	const interactions = useInteractionLayers();
 
@@ -68,8 +74,11 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 				});
 		}
 		fetch("/api/settings")
-			.then((r) => r.json() as Promise<{ settings: { models?: ModelsSettings } | null }>)
-			.then((body) => setModels(body.settings?.models ?? undefined))
+			.then((r) => r.json() as Promise<{ settings: { models?: ModelsSettings } | null; modelSelectionManaged?: boolean }>)
+			.then((body) => {
+				setModels(body.settings?.models ?? undefined);
+				setManaged(body.modelSelectionManaged === true);
+			})
 			.catch(() => {
 				/* the record fetch failing leaves the control read-only
 				   ("—" triggers, closed menus) — same posture as a
@@ -223,6 +232,7 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 	// tab-focus. Both work from any focus, including mid-typing.
 	useEffect(() => {
 		const onOpenPicker = () => {
+			if (managed) return;
 			if (!isInputShortcutScopeEligible(containerRef.current, interactions)) return;
 			setOpen("model");
 			setError(null);
@@ -230,10 +240,11 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 		};
 		window.addEventListener("lh:kbd-open-model-picker", onOpenPicker);
 		return () => window.removeEventListener("lh:kbd-open-model-picker", onOpenPicker);
-	}, [refresh, interactions]);
+	}, [refresh, interactions, managed]);
 
 	useEffect(() => {
 		const onCycleThinking = () => {
+			if (managed) return;
 			if (!isInputShortcutScopeEligible(containerRef.current, interactions)) return;
 			if (levels.length === 0) return;
 			const idx = effectiveLevel === undefined ? -1 : levels.indexOf(effectiveLevel);
@@ -243,7 +254,7 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 		};
 		window.addEventListener("lh:kbd-cycle-thinking", onCycleThinking);
 		return () => window.removeEventListener("lh:kbd-cycle-thinking", onCycleThinking);
-	}, [levels, effectiveLevel, effectiveProvider, effectiveId, apply, interactions]);
+	}, [levels, effectiveLevel, effectiveProvider, effectiveId, apply, interactions, managed]);
 
 	// Selecting a model (click and Enter share one path): keep the
 	// thinking level only when the new model supports it — otherwise
@@ -265,20 +276,26 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 	// path above): the cached list shows instantly, the fresh federation
 	// swaps in when it lands.
 	const openMenu = (kind: "model" | "thinking") => {
+		// One gate for every entry point (click, ⌘K, ⇧⇥): under a managed policy
+		// no menu opens at all, so nothing can start a write the server refuses.
+		if (managed) return;
 		setOpen((o) => (o === kind ? null : kind));
 		setError(null);
 		if (kind === "model") refresh();
 	};
 
 	return (
-		<div ref={containerRef} className="relative flex items-center gap-1.5" data-testid="model-control">
+		<div ref={containerRef} className="relative flex items-center gap-1.5" data-testid="model-control" data-managed={managed || undefined}>
 			<Hint
-				label={effectiveId ? `${effectiveProvider ? `${effectiveProvider}:` : ""}${effectiveId}` : "Model selector"}
-				action="open-model-picker"
+				label={managed ? MODEL_SELECTION_MANAGED : effectiveId ? `${effectiveProvider ? `${effectiveProvider}:` : ""}${effectiveId}` : "Model selector"}
+				action={managed ? undefined : "open-model-picker"}
 				side="bottom"
 			>
 				<ModelPickerPill
 					data-testid="stats-model"
+					disabled={managed}
+					aria-disabled={managed}
+					title={managed ? MODEL_SELECTION_MANAGED : undefined}
 					onClick={() => openMenu("model")}
 					aria-expanded={open === "model"}
 				>{effectiveId ? prettyModel(effectiveId) : "—"}</ModelPickerPill>
@@ -287,14 +304,17 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 				// "Thinking" + its real shortcut via the registry (owner interlude
 				// 2026-09-25): ⇧⇥ cycles the level, so "Thinking (⇧⇥)" —
 				// rebind-live like every Hint suffix.
-				label="Thinking"
-				action="cycle-thinking"
+				label={managed ? MODEL_SELECTION_MANAGED : "Thinking"}
+				action={managed ? undefined : "cycle-thinking"}
 				side="bottom"
 			>
 				<ModelPickerPill
 					data-testid="stats-thinking"
+					disabled={managed}
+					aria-disabled={managed}
+					title={managed ? MODEL_SELECTION_MANAGED : undefined}
 					onClick={() => {
-						if (entry === undefined) return;
+						if (managed || entry === undefined) return;
 						openMenu("thinking");
 					}}
 					aria-expanded={open === "thinking"}

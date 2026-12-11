@@ -24,7 +24,8 @@ import type { PiEngine } from "../src/agent/models.ts";
 const testData = mkdtempSync(join(tmpdir(), "lh-cli-harness-data-"));
 process.env.LH_DATA_DIR = testData;
 after(() => rmSync(testData, { recursive: true, force: true }));
-const { PATHS, SETTINGS_FILE } = await import("../config.ts");
+const {PATHS, settingsFile, userPaths } = await import("../config.ts");
+const SETTINGS_FILE = settingsFile();
 const { readSettings, writeSettings } = await import("../src/store/settings.ts");
 const { LIVE_PROCESS_IDLE_TIMEOUT_MS, liveProcessIdleTimeoutMs } = await import("../src/agent/claude-code/live-processes.ts");
 const { CLAUDE_CODE_MODELS } = await import("../src/agent/claude-code/provider.ts");
@@ -113,7 +114,7 @@ function createFakeRun(t: TestContext, scenarios: string[][]): FakeRun {
 function createClaudeCodeChat(t: TestContext): string {
 	const chat = chatStore.createChat("Claude Code: question answered later");
 	chatStore.saveSettings(chat.id, { model: { provider: "claude-code", id: "sonnet" } });
-	t.after(() => unlinkSync(join(PATHS.chats, `${chat.id}.json`)));
+	t.after(() => unlinkSync(join(userPaths().chats, `${chat.id}.json`)));
 
 	return chat.id;
 }
@@ -233,7 +234,7 @@ test("a question answered before the idle timeout continues the waiting CLI proc
 
 	assert.equal(fakeRun.children.length, 1);
 	assert.deepEqual(cliContextWindowOf(chatStore.getChat(chatId)!.messages), { model: "claude-code:sonnet", tokens: 200000 });
-	assert.deepEqual(cliContextWindowOf(JSON.parse(readFileSync(join(PATHS.chats, `${chatId}.json`), "utf8")).messages), { model: "claude-code:sonnet", tokens: 200000 });
+	assert.deepEqual(cliContextWindowOf(JSON.parse(readFileSync(join(userPaths().chats, `${chatId}.json`), "utf8")).messages), { model: "claude-code:sonnet", tokens: 200000 });
 	assert.ok(getLastAssistantText(chatId).includes(ANSWER_TEXT), getLastAssistantText(chatId));
 	await waitForExit(waiting);
 });
@@ -384,7 +385,7 @@ test("a bare send_to_user beside a question holds the question until the message
 	// Inspect the actual outward carriers, not an isolated metadata stripper.
 	// The rejection result is ordinary model-facing feedback; the signal and
 	// skipped bare tool intent themselves never enter any message shape.
-	const disk = readFileSync(join(PATHS.chats, `${chatId}.json`), "utf8");
+	const disk = readFileSync(join(userPaths().chats, `${chatId}.json`), "utf8");
 	assert.ok(disk.includes(firstQuizId));
 	assert.ok(wire.includes(firstQuizId) && wire.includes(quizId), "subscribed to both responses");
 	assert.ok(modelInputs.some(input => input.includes(firstQuizId) && input.includes("bare tool name")), "retry sees the rejected quiz result");

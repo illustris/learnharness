@@ -2,7 +2,8 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AUTH_FILE } from "../../../config.ts";
+import { authFile, usersDir } from "../../../config.ts";
+import { scopedUser, userDirectoryName } from "../../core/user-context.ts";
 import { comparisonPath, guardSourcePath, isWithin, realSourcePath as realOrMissing, resolvePolicy, type ResolvedFileAccessPolicy } from "./file-access.ts";
 
 /**
@@ -106,12 +107,12 @@ function isCredentialTemp(absolute: string, directory: string, authBasename: str
 /** String-only check, also usable with synthetic home/credential locations.
  *  The runtime guard below additionally resolves both sources and protected roots.
  *  Only credentials are app-private denials: learning data remains readable. */
-export function isSensitivePath(absolute: string, home: string = os.homedir(), authFile: string = AUTH_FILE): boolean {
+export function isSensitivePath(absolute: string, home: string = os.homedir(), authFilePath: string = authFile()): boolean {
 	const file = comparisonPath(absolute);
 	return ENV_FILE.test(path.basename(file)) ||
 		SENSITIVE_HOME_PATHS.some((p) => isWithin(file, path.join(home, p), true)) ||
-		credentialFiles(authFile).some((p) => isWithin(file, p)) ||
-		isCredentialTemp(file, path.dirname(authFile), path.basename(comparisonPath(authFile)));
+		credentialFiles(authFilePath).some((p) => isWithin(file, p)) ||
+		isCredentialTemp(file, path.dirname(authFilePath), path.basename(comparisonPath(authFilePath)));
 }
 
 /** An unrelated inaccessible/broken protected root must not break ordinary
@@ -151,16 +152,39 @@ export function sensitiveHomeLocations(
 	});
 }
 
+/** HOSTED MODE: every user's records live under one users root, and the file
+ *  tools run as the server user — so without this, user A's agent could read
+ *  user B's exported files by path. Refuse the whole users root EXCEPT the
+ *  calling user's own directory (their own data stays readable to them, as it
+ *  is in single-user mode, where LH_DATA_DIR itself was never denied).
+ *  Pure and injectable so the rule can be tested on synthetic roots. */
+export function crossesIntoOtherUserData(absolute: string, usersRoot: string, ownDirectory: string | undefined): boolean {
+	if (!isWithin(absolute, usersRoot)) return false;
+	return ownDirectory === undefined || !isWithin(absolute, ownDirectory);
+}
+
+/** The users-root guard for the current scope, or undefined outside hosted
+ *  mode (nothing is denied that was not denied before). */
+function otherUserDataGuard(): ((absolute: string) => boolean) | undefined {
+	const user = scopedUser();
+	if (!user) return undefined;
+	const root = protectedRealPath(usersDir());
+	const own = protectedRealPath(path.join(/* turbopackIgnore: true */ root, userDirectoryName(user.sub)));
+	return (absolute) => crossesIntoOtherUserData(absolute, root, own);
+}
+
 /** One snapshot per resolution/walk, not per visited entry. Resolve protected
- *  roots too: a sensitive directory or AUTH_FILE can itself be a symlink to
+ *  roots too: a sensitive directory or authFile() can itself be a symlink to
  *  a location outside home. Never read credential contents or app records. */
 function sourcePathCheck(home = os.homedir()): (absolute: string) => boolean {
 	const homeRoots = sensitiveHomeLocations(home).map(protectedRealPath);
-	const files = credentialFiles(AUTH_FILE).map(protectedRealPath);
-	const credentialDir = protectedRealPath(path.dirname(AUTH_FILE));
+	const files = credentialFiles(authFile()).map(protectedRealPath);
+	const credentialDir = protectedRealPath(path.dirname(authFile()));
+	const otherUsers = otherUserDataGuard();
 	return (absolute) => isSensitivePath(absolute, home) ||
 		homeRoots.some((p) => isWithin(absolute, p, true)) ||
-		files.some((p) => isWithin(absolute, p)) || isCredentialTemp(absolute, credentialDir, path.basename(comparisonPath(AUTH_FILE)));
+		files.some((p) => isWithin(absolute, p)) || isCredentialTemp(absolute, credentialDir, path.basename(comparisonPath(authFile()))) ||
+		(otherUsers?.(absolute) ?? false);
 }
 
 function checkedSourcePath(absolute: string, denied: (absolute: string) => boolean): string {

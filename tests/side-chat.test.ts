@@ -16,7 +16,7 @@ process.env.LH_DATA_DIR = TMP_DATA;
 const { chatStore } = await import("../src/store/chats.ts");
 const { createSideChatService } = await import("../src/server/side-chat.ts");
 const { composeSideChatInstructions } = await import("../src/agent/side-chat.ts");
-const { subscribe } = await import("../src/core/events.ts");
+const { subscribe } = await import("../src/core/event-bus.ts");
 const core = await import("../src/core/index.ts");
 import { createFauxCore, fauxAssistantMessage, type AssistantMessage, type ToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { LhMessage, SideChatAnchor, SideChatThread, QuestionAnswerData } from "../src/core/index.ts";
@@ -328,7 +328,8 @@ describe("side instructions", () => {
 		assert.doesNotMatch(prompt, /probe_done|plan_init/, "no teaching base or tool doctrine");
 	});
 	it("keeps side brevity last while still honoring enabled shared overrides", async () => {
-		const { PROMPTS_OVERRIDE_DIR } = await import("../config.ts");
+		const { promptsOverrideDir } = await import("../config.ts");
+		const PROMPTS_OVERRIDE_DIR = promptsOverrideDir();
 		assert.ok(PROMPTS_OVERRIDE_DIR.startsWith(TMP_DATA + path.sep));
 		const file = path.join(PROMPTS_OVERRIDE_DIR, "shared", "10-voice.md");
 		fs.mkdirSync(path.dirname(file), { recursive: true });

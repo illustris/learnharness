@@ -18,6 +18,8 @@
  * (status error "Aborted by learner" + the abort steer); the runner only unwinds.
  */
 
+import { scopedId } from "../../core/user-context.ts";
+
 interface LhAbortGlobal {
 	__lhJobAborts?: Map<string, AbortController>;
 }
@@ -29,12 +31,12 @@ function registry(): Map<string, AbortController> {
 
 /** The runner registers its controller at job start (idempotent overwrite). */
 export function registerJobAbort(jobId: string, controller: AbortController): void {
-	registry().set(jobId, controller);
+	registry().set(scopedId(jobId), controller);
 }
 
 /** The runner unregisters in its finally block (job settled or unwound). */
 export function unregisterJobAbort(jobId: string): void {
-	registry().delete(jobId);
+	registry().delete(scopedId(jobId));
 }
 
 /** True while the job's loop is EXECUTING (a controller is registered) —
@@ -45,16 +47,16 @@ export function unregisterJobAbort(jobId: string): void {
  *  spans computation and cleanup only. Finished outcomes have independent,
  *  persisted delivery obligations; no worker waits for their consumption. */
 export function isJobLive(jobId: string): boolean {
-	return registry().has(jobId);
+	return registry().has(scopedId(jobId));
 }
 
 /** Abort a running job's loop. Returns false when no controller is live —
  * the job's loop is not executing. The endpoint separately refuses abort
  * for a finished worker, even while its session delivery remains pending. */
 export function fireJobAbort(jobId: string): boolean {
-	const controller = registry().get(jobId);
+	const controller = registry().get(scopedId(jobId));
 	if (!controller) return false;
-	registry().delete(jobId);
+	registry().delete(scopedId(jobId));
 	controller.abort();
 	return true;
 }

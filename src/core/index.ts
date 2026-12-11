@@ -84,6 +84,11 @@ export * from "./dictation.ts";
 // shape its success line describes, hence this type-only re-export.
 export type { ChatDeleteMode, ChatDeletionStats } from "./graph-deletion.ts";
 export * from "./settings-resolution.ts";
+// The operator model policy (hosted mode) is server-side: it reads a file and
+// validates with zod. The browser needs exactly ONE thing from it — the
+// sentence shown when model selection is reserved — so that constant alone is
+// re-exported, keeping the rest (and zod) out of every page bundle.
+export { MODEL_SELECTION_MANAGED } from "./operator-models.ts";
 export * from "./search.ts"; // search port (search wave, 2026-09-20)
 export * from "./session-find.ts";
 export * from "./session-navigation.ts";

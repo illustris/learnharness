@@ -169,8 +169,12 @@
 
 			devShells = forEachSystem (system: {
 				default = pkgsFor.${system}.mkShell {
-					packages = [ pkgsFor.${system}.nodejs_26 ];
+					# Chromium: headless renders (figures, demo verification) and the
+					# browser-mode tests need one. Setting CHROME_PATH here means
+					# `nix develop` + `npm run dev` finds a browser with no manual setup.
+					packages = [ pkgsFor.${system}.nodejs_26 pkgsFor.${system}.chromium ];
 					NEXT_TELEMETRY_DISABLED = "1";
+					CHROME_PATH = "${pkgsFor.${system}.chromium}/bin/chromium";
 				};
 			});
 
@@ -214,5 +218,147 @@
 							'';
 				}
 			);
+			nixosModules.default =
+				{ lib, config, pkgs, ... }:
+				with lib;
+				let
+					cfg = config.services.learnharness;
+					package = self.packages.${pkgs.system}.learnharness;
+					# Credentials arrive as CREDENTIALS_DIRECTORY/<name>. The launcher reads
+					# the operator keys itself (LH_OPERATOR_KEY_FILES); the two OIDC values
+					# are not *_FILE variables, so a wrapper reads them first.
+					stateCredential = "lh-oidc-state-key";
+					operatorNames = attrNames cfg.operatorKeyFiles;
+					needsWrapper = cfg.oidcClientSecretFile != null || cfg.oidcStateKeyFile != null;
+					readCredential = name: ''"$(tr -d '[:space:]' < "$CREDENTIALS_DIRECTORY/${name}")"'';
+					wrapper = pkgs.writeShellScript "learnharness-hosted" ''
+						set -eu
+						${optionalString (cfg.oidcClientSecretFile != null) "export LH_OIDC_CLIENT_SECRET=${readCredential "oidc-client-secret"}"}
+						${optionalString (cfg.oidcStateKeyFile != null) "export LH_OIDC_STATE_KEY=${readCredential stateCredential}"}
+						exec ${package}/bin/learnharness-server
+					'';
+					execStart = if needsWrapper then wrapper else "${package}/bin/learnharness-server";
+				in
+				{
+					options.services.learnharness = {
+						enable = mkEnableOption "LearnHarness (hosted, multi-user)";
+
+						package = mkOption {
+							type = types.package;
+							default = package;
+							description = "The LearnHarness package to run.";
+						};
+
+						host = mkOption {
+							type = types.str;
+							default = "127.0.0.1";
+							description = "Address to bind. Keep it loopback behind a reverse proxy.";
+						};
+
+						port = mkOption {
+							type = types.port;
+							default = 3000;
+							description = "Port to bind.";
+						};
+
+						dataDir = mkOption {
+							type = types.path;
+							default = "/var/lib/learnharness";
+							description = "Process-wide data root. Each user's records live under users/<sub>/.";
+						};
+
+						oidcIssuer = mkOption {
+							type = types.str;
+							example = "https://idp.example.com/realms/lh";
+							description = "OIDC issuer URL. Setting it turns hosted mode on.";
+						};
+
+						oidcClientId = mkOption {
+							type = types.str;
+							example = "learnharness";
+							description = "OIDC client id. The client's redirect URI must be <origin>/api/auth/callback.";
+						};
+
+						oidcClientSecretFile = mkOption {
+							type = types.nullOr types.path;
+							default = null;
+							description = "File holding the OIDC client secret (a confidential client). Null for a public client.";
+						};
+
+						oidcStateKeyFile = mkOption {
+							type = types.nullOr types.path;
+							default = null;
+							description = "File holding base64 of 32 bytes to seal login transactions. Share it across replicas; each replica generates its own otherwise.";
+						};
+
+						operatorModelsFile = mkOption {
+							type = types.nullOr types.path;
+							default = null;
+							description = "The operator model policy (operator-models.json), installed into the data root. Null: hosted BYOK, no shared inference.";
+						};
+
+						operatorKeyFiles = mkOption {
+							type = types.attrsOf (types.either types.path types.str);
+							default = { };
+							example = { OPERATOR_LITELLM_KEY = "/run/keys/litellm"; };
+							description = "Operator inference keys by environment-variable NAME → file. Each becomes a systemd credential the launcher reads.";
+						};
+
+						allowedHosts = mkOption {
+							type = types.listOf types.str;
+							default = [ ];
+							example = [ "learn.example.com" ];
+							description = "Public host names the app may be addressed by (LH_ALLOWED_HOSTS), for a reverse proxy.";
+						};
+
+						hostedFolders = mkOption {
+							type = types.nullOr types.str;
+							default = null;
+							description = "LH_HOSTED_FOLDERS: comma-separated learner-source folders shared with every user.";
+						};
+
+						environment = mkOption {
+							type = types.attrsOf types.str;
+							default = { };
+							description = "Extra environment variables. Never put secrets here: use the *File options.";
+						};
+					};
+
+					config = mkIf cfg.enable {
+						# The policy is read from <dataDir>/operator-models.json. Install the
+						# operator's copy there, so changing it is a declarative update.
+						systemd.tmpfiles.rules = mkIf (cfg.operatorModelsFile != null) [
+							"L+ ${cfg.dataDir}/operator-models.json - - - - ${cfg.operatorModelsFile}"
+						];
+
+						systemd.services.learnharness = {
+							description = "LearnHarness (hosted, multi-user)";
+							wantedBy = [ "multi-user.target" ];
+							after = [ "network.target" ];
+							# Headless renders (figures, demo verification) need a Chromium on
+							# PATH for the launcher's CHROME_PATH default to resolve.
+							path = [ pkgs.chromium ];
+							serviceConfig = {
+								ExecStart = execStart;
+								DynamicUser = true;
+								StateDirectory = mkIf (cfg.dataDir == "/var/lib/learnharness") "learnharness";
+								ReadWritePaths = [ cfg.dataDir ];
+								Environment = [
+									"LH_HOST=${cfg.host}"
+									"PORT=${toString cfg.port}"
+									"LH_DATA_DIR=${cfg.dataDir}"
+									"LH_OIDC_ISSUER=${cfg.oidcIssuer}"
+									"LH_OIDC_CLIENT_ID=${cfg.oidcClientId}"
+								] ++ (optional (cfg.allowedHosts != [ ]) "LH_ALLOWED_HOSTS=${concatStringsSep "," cfg.allowedHosts}")
+									++ (optional (cfg.hostedFolders != null) "LH_HOSTED_FOLDERS=${cfg.hostedFolders}")
+									++ (optional (operatorNames != [ ]) "LH_OPERATOR_KEY_FILES=${concatStringsSep " " (map (name: "${name}=$CREDENTIALS_DIRECTORY/${name}") operatorNames)}")
+									++ (mapAttrsToList (name: value: "${name}=${value}") cfg.environment);
+								LoadCredential = (optional (cfg.oidcClientSecretFile != null) "oidc-client-secret:${cfg.oidcClientSecretFile}")
+									++ (optional (cfg.oidcStateKeyFile != null) "${stateCredential}:${cfg.oidcStateKeyFile}")
+									++ (map (name: "${name}:${cfg.operatorKeyFiles.${name}}") operatorNames);
+							};
+						};
+					};
+				};
 		};
 }

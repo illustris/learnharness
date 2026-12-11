@@ -156,7 +156,7 @@ export interface CoverageEntry {
 }
 
 /**
- * Store format (src/store/graph.ts): JSONL ledgers at config.LEDGER_FILES
+ * Store format (src/store/graph.ts): JSONL ledgers at config.ledgerFiles()
  * (nodes/chains/sessions), all append-only. Edges are NEVER stored — the
  * derived view (implication nodes + untyped arrows) is rebuilt from chains
  * on every read (chains-primary, owner 2026-09-30).

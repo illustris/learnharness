@@ -1,8 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { PATHS, GRAPH_FORMAT_FILE, RENDER_SETTINGS_FILE } from "../../config.ts";
+import { PATHS, graphFormatFile, renderSettingsFile, userPaths } from "../../config.ts";
 import packageJson from "../../package.json";
-import { emit, subscribe } from "../core/events.ts";
+import { emit, subscribe } from "../core/event-bus.ts";
+import { runAs, scopedUser, userDirectoryName, type RequestUser } from "../core/user-context.ts";
 import { createPluginAgentService } from "../agent/plugin-agents.ts";
 import { createPluginWorkerService } from "../agent/plugin-workers.ts";
 import { registerJobAbort, unregisterJobAbort } from "../agent/subagents/aborts.ts";
@@ -15,7 +16,7 @@ import { sideChats } from "./side-chat.ts";
 import { createPluginInference } from "./plugin-inference.ts";
 import { createPluginBackgroundTool, recoverPluginBackgroundJob } from "./plugin-background-tools.ts";
 import { registerPluginWorkerActivity } from "./plugin-worker-activity.ts";
-import { deliverJobResult, setPluginJobRecovery } from "./jobs.ts";
+import { deliverJobResult, setPluginJobRecovery, type PluginJobRecovery } from "./jobs.ts";
 import { createPluginHost } from "./plugin-host.ts";
 import { createCommunityPluginCatalog } from "./community-plugin-catalog.ts";
 import { createPluginTransport } from "./plugin-transport.ts";
@@ -25,84 +26,159 @@ import { stores } from "./stores.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 import { compactionInFlight } from "./compaction.ts";
 
-export const pluginDirectory = path.join(/* turbopackIgnore: true */ PATHS.data, "plugins");
+/** The user's plugin package directory (one per user in hosted mode). */
+function pluginDirectory(): string {
+	return path.join(/* turbopackIgnore: true */ userPaths().data, "plugins");
+}
 // Explicitly staged by build-server, not discovered by Next's filesystem tracer.
+// `directory` and `ids` are shipped assets (constant); the DATA directory is
+// per user.
 const core = {
 	directory: path.join(/* turbopackIgnore: true */ PATHS.root, "core-plugins"),
-	dataDirectory: path.join(/* turbopackIgnore: true */ PATHS.data, "core-plugin-data"),
+	dataDirectory: (): string => path.join(/* turbopackIgnore: true */ userPaths().data, "core-plugin-data"),
 	ids: corePluginIds,
 };
-const coreData = { directory: core.dataDirectory, ids: core.ids };
+function coreData() {
+	return { directory: core.dataDirectory(), ids: core.ids };
+}
 type Host = ReturnType<typeof createPluginHost>;
 interface Runtime { host: Host; ready: Promise<void> }
+type Catalog = typeof localCatalog;
+interface UserRuntime extends Runtime { catalog: Catalog }
+/** The legacy single runtime (desktop / dev) — ALSO the shape tests inject to
+ *  fake a host (`global.__lhPlugins = { host, ready }`), so it stays exactly
+ *  that and is never turned into a map. */
 interface PluginGlobal { __lhPlugins?: Runtime }
+/** Per-USER runtimes (hosted mode), kept under their own key so the legacy
+ *  global above keeps its contract. Keyed by the validated directory name. */
+interface UserRuntimesGlobal { __lhPluginsByUser?: Map<string, UserRuntime> }
 
-/** Single composition for every Next entry. Importing this module does not load
- * plugin code or touch plugin storage; instrumentation (or a route) initializes it. */
+function userRuntimes(): Map<string, UserRuntime> {
+	const g = globalThis as typeof globalThis & UserRuntimesGlobal;
+	return (g.__lhPluginsByUser ??= new Map());
+}
+
+/** One composition per user for every Next entry. Importing this module does
+ *  not load plugin code or touch plugin storage; a user's host is created
+ *  lazily on their first request that needs it. In hosted mode each user gets
+ *  their OWN host — plugin packages, enablement state and plugin data live
+ *  under their data root — so one user's enabled plugin is not enabled for
+ *  another, and no plugin run reads another user's data.
+ *
+ *  Outside hosted mode this is the ORIGINAL single process-wide runtime under
+ *  `__lhPlugins`, byte-for-byte. */
 function runtime(): Runtime {
 	const global = globalThis as typeof globalThis & PluginGlobal;
-	if (global.__lhPlugins) return global.__lhPlugins;
-	const learning = createPluginLearningData({
-		directory: PATHS.data, chatStore: stores.chatStore, graphStore: stores.graphStore,
+	const user = scopedUser();
+	// Legacy path (no hosted user): the single process-wide runtime.
+	if (!user) return global.__lhPlugins ??= buildRuntime(localCatalog);
+	return userRuntime(user);
+}
+
+function userRuntime(user: RequestUser): UserRuntime {
+	const runtimes = userRuntimes();
+	const key = userDirectoryName(user.sub);
+	const existing = runtimes.get(key);
+	if (existing) return existing;
+	const catalog = createCommunityPluginCatalog({ getHost: () => runAs(user, getPluginHost), appVersion: packageJson.version, coreIds: core.ids });
+	const created = { ...buildRuntime(catalog, user), catalog };
+	runtimes.set(key, created);
+	return created;
+}
+
+// Jobs has one process-wide recovery hook. Resolve the sweeping user's paths
+// at invocation, never the user who happened to initialize a host last.
+const recoverJob: PluginJobRecovery = job => {
+	const directory = pluginDirectory(), taskCore = coreData();
+	return recoverPluginBackgroundJob(job, {
+		jobStore: stores.jobStore, deliver: deliverJobResult,
+		readTask: (pluginId, taskId, requestId) => readPluginTaskRecord(directory, pluginId, taskId, requestId, taskCore),
+		registerAbort: registerJobAbort, unregisterAbort: unregisterJobAbort,
+	});
+};
+
+/** Construct a host (and its startup recovery) rooted in the CURRENT user's
+ *  data directory — resolved inside, per call, never frozen at load. */
+function buildRuntime(catalog: Catalog, owner?: RequestUser): Runtime {
+	const directory = pluginDirectory(), taskCore = coreData();
+	// A plugin can retain a service or invoke a callback outside its request.
+	// Bind only the user, not the entire Next request's async context.
+	function owned<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R {
+		return owner ? (...args) => runAs(owner, () => fn(...args)) : fn;
+	}
+	function ownedApi<T extends object>(api: T): T {
+		if (!owner) return api;
+		return Object.fromEntries(Object.entries(api).map(([key, value]) =>
+			[key, typeof value === "function" ? owned(value.bind(api)) : value])) as T;
+	}
+	const learning = ownedApi(createPluginLearningData({
+		directory: userPaths().data, chatStore: stores.chatStore, graphStore: stores.graphStore,
 		isBusy: isTurnRunning, isCompacting: compactionInFlight, projectSideThreads: sideChats.projectThreads,
 		readMetadata(name) {
 			assertGraphFormat();
-			try { return JSON.parse(fs.readFileSync(name === "format.json" ? GRAPH_FORMAT_FILE : RENDER_SETTINGS_FILE, "utf8")); }
+			try { return JSON.parse(fs.readFileSync(name === "format.json" ? graphFormatFile() : renderSettingsFile(), "utf8")); }
 			catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 		},
-	});
-	const host = createPluginHost({
-		directory: pluginDirectory, core, appVersion: packageJson.version,
-		// The host first restores any interrupted build swap, then sweeps
-		// task records (including disabled packages), then discovers code.
-		recoverTaskRecords: () => Object.fromEntries(Object.entries(recoverPluginTaskRecords(pluginDirectory, coreData)).map(([id, error]) => [id, `Task recovery failed: ${error}`])),
-		readCommunityCatalog: communityPluginCatalog.readFeed,
-		downloadCommunityUpdate: communityPluginCatalog.downloadUpdate,
-		// The process-global runtime owns one admission slot across all plugins
-		// and every separately compiled Next route module.
+	}));
+	const host = ownedApi(createPluginHost({
+		directory, core: { ...core, dataDirectory: taskCore.directory }, appVersion: packageJson.version,
+		// Restore interrupted build swaps before sweeping even disabled packages.
+		recoverTaskRecords: () => Object.fromEntries(Object.entries(recoverPluginTaskRecords(directory, taskCore)).map(([id, error]) => [id, `Task recovery failed: ${error}`])),
+		readCommunityCatalog: owned(catalog.readFeed),
+		downloadCommunityUpdate: owned(catalog.downloadUpdate),
+		// One admission slot across this runtime's plugins and Next route modules.
 		convertDocument: createPluginDocumentConverter().convert,
 		createServices({ manifest, dataDirectory, signal }) {
 			const inference = createPluginInference({ signal, dataDirectory });
-			const agents = createPluginAgentService({
+			const agents = ownedApi(createPluginAgentService({
 				store: createPluginAgentRecordStore(path.join(/* turbopackIgnore: true */ dataDirectory, "agents")),
-				engineFor: inference.engineFor, onUsage: inference.onUsage, signal,
-				onChange: () => { if (!signal.aborted) emit("plugin-message", { pluginId: manifest.id, topic: "agents-changed" }); },
-			});
+				engineFor: owned(inference.engineFor), onUsage: inference.onUsage, signal,
+				onChange: owned(() => { if (!signal.aborted) emit("plugin-message", { pluginId: manifest.id, topic: "agents-changed" }); }),
+			}));
 			const workerActivity = registerPluginWorkerActivity({
 				pluginId: manifest.id, pluginName: manifest.name, signal,
 				cancel: taskId => workers.cancel(taskId),
 			});
-			const workers = createPluginWorkerService({
+			const workers = ownedApi(createPluginWorkerService({
 				store: createPluginTaskRecordStore(path.join(/* turbopackIgnore: true */ dataDirectory, "tasks")),
-				engineFor: inference.engineFor, onUsage: inference.onUsage, signal,
-				onChange: workerActivity,
-			});
-			return { learning, inference: inference.inference, agents, workers,
+				engineFor: owned(inference.engineFor), onUsage: inference.onUsage, signal,
+				onChange: owned(workerActivity),
+			}));
+			const api = ownedApi(inference.inference);
+			// A stream is single-use. Re-enter its owner for each pull and close,
+			// not just for the generator factory (which runs no inference yet).
+			if (owner) api.stream = request => {
+				const iterator = runAs(owner, () => inference.inference.stream(request)[Symbol.asyncIterator]());
+				const stream = {
+					[Symbol.asyncIterator]() { return this; },
+					next: owned(iterator.next.bind(iterator)),
+					return: iterator.return && owned(iterator.return.bind(iterator)),
+					throw: iterator.throw && owned(iterator.throw.bind(iterator)),
+				};
+				return stream;
+			};
+			return { learning, inference: api, agents, workers,
 				createBackgroundTool(context, definition) {
-					return createPluginBackgroundTool({
+					const tool = createPluginBackgroundTool({
 						pluginId: manifest.id, context, definition, workers, signal, jobStore: stores.jobStore,
 						deliver: deliverJobResult, isActive: () => !signal.aborted,
 						registerAbort: registerJobAbort, unregisterAbort: unregisterJobAbort,
 					});
+					return { ...tool, execute: owned(tool.execute) };
 				},
 			};
 		},
-		subscribeEvents: subscribe,
-		onChange: communityEnabled => emit("plugins-changed", { communityEnabled }),
-		onNotification: (notification) => emit("plugin-message", notification),
-	});
-	// Defer recovery/activation until the process-wide holder is published.
+		subscribeEvents: owned(listener => subscribe(owned(listener))),
+		onChange: owned(communityEnabled => emit("plugins-changed", { communityEnabled })),
+		onNotification: owned(notification => emit("plugin-message", notification)),
+	}));
+	// Defer recovery/activation until the runtime is published.
 	const ready = Promise.resolve().then(async () => {
-		setPluginJobRecovery(job => recoverPluginBackgroundJob(job, {
-			jobStore: stores.jobStore, deliver: deliverJobResult,
-			readTask: (pluginId, taskId, requestId) => readPluginTaskRecord(pluginDirectory, pluginId, taskId, requestId, coreData),
-			registerAbort: registerJobAbort, unregisterAbort: unregisterJobAbort,
-		}));
+		setPluginJobRecovery(recoverJob);
 		// List and Off stay available during asynchronous saved community activation.
 		await host.initialize({ backgroundCommunity: true });
 	});
-	global.__lhPlugins = { host, ready };
-	return global.__lhPlugins;
+	return { host, ready };
 }
 
 export async function initializePlugins(): Promise<void> { await runtime().ready; }
@@ -121,4 +197,23 @@ export async function getPluginQuestionTypeResolver(): Promise<Host["resolveQues
 }
 export const pluginTransport = createPluginTransport({ getHost: getPluginHost, directory: pluginDirectory });
 
-export const communityPluginCatalog = createCommunityPluginCatalog({ getHost: getPluginHost, appVersion: packageJson.version, coreIds: core.ids });
+const localCatalog = createCommunityPluginCatalog({ getHost: getPluginHost, appVersion: packageJson.version, coreIds: core.ids });
+function currentCatalog(): Catalog {
+	const user = scopedUser();
+	return user ? userRuntime(user).catalog : localCatalog;
+}
+
+// Resolve at call time, even for destructured route handlers. The pinned
+// README image cache and host callbacks belong to the same user runtime.
+export const communityPluginCatalog: Catalog = {
+	list: request => currentCatalog().list(request),
+	readme: (id, request) => currentCatalog().readme(id, request),
+	readmeImage: (id, request) => currentCatalog().readmeImage(id, request),
+	install: (id, request) => currentCatalog().install(id, request),
+	uninstall: (id, request) => currentCatalog().uninstall(id, request),
+	updateSettings: (id, request) => currentCatalog().updateSettings(id, request),
+	setAutomaticUpdates: (id, request) => currentCatalog().setAutomaticUpdates(id, request),
+	stageUpdate: (id, request) => currentCatalog().stageUpdate(id, request),
+	readFeed: signal => currentCatalog().readFeed(signal),
+	downloadUpdate: (listing, release, signal) => currentCatalog().downloadUpdate(listing, release, signal),
+};

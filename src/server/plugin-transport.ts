@@ -1,5 +1,6 @@
 import { isPluginHostError } from "./plugin-host.ts";
 import { apiRequestRefusal } from "./desktop-access.ts";
+import { withRoutedUser } from "./request-user.ts";
 import type { PluginFrontendContext, PluginInfo } from "../core/plugins.ts";
 
 /** Thin HTTP adapter, separately injectable so its tests never boot plugins. */
@@ -24,7 +25,7 @@ async function objectBody(request: Request): Promise<Record<string, unknown>> {
 	if (!body || typeof body !== "object" || Array.isArray(body)) throw new InputError("Expected a JSON object");
 	return body as Record<string, unknown>;
 }
-export function createPluginTransport(deps: { getHost(): Promise<PluginTransportHost>; directory: string }) {
+export function createPluginTransport(deps: { getHost(): Promise<PluginTransportHost>; directory: string | (() => string) }) {
 	const guarded = async (handle: () => Promise<Response>) => {
 		try { return await handle(); }
 		catch (error) {
@@ -32,7 +33,9 @@ export function createPluginTransport(deps: { getHost(): Promise<PluginTransport
 			return json({ error: error instanceof Error || isPluginHostError(error) ? error.message : "Plugin request failed" }, status);
 		}
 	};
-	const catalog = (host: PluginTransportHost) => ({ plugins: host.list(), directory: deps.directory, conflicts: host.conflicts(), ...(host.communityEnabled ? { communityEnabled: host.communityEnabled(), communityModeError: host.communityModeError?.(), catalogUninstallableIds: host.catalogUninstallableIds?.() ?? [] } : {}) });
+	// directory may be a function, resolved per request: the CALLING user's plugin
+	// directory (per-user hosts in hosted mode), never a frozen path.
+	const catalog = (host: PluginTransportHost) => ({ plugins: host.list(), directory: typeof deps.directory === "function" ? deps.directory() : deps.directory, conflicts: host.conflicts(), ...(host.communityEnabled ? { communityEnabled: host.communityEnabled(), communityModeError: host.communityModeError?.(), catalogUninstallableIds: host.catalogUninstallableIds?.() ?? [] } : {}) });
 	return {
 		list: () => guarded(async () => json(catalog(await deps.getHost()))),
 		refresh: (request: Request) => guarded(async () => {
@@ -73,7 +76,10 @@ export function createPluginTransport(deps: { getHost(): Promise<PluginTransport
 
 /** This one streamed route must avoid Proxy's silently truncated body clone.
  * Preserve the identical mode-aware API policy before ANY params/body/host
- * work, including unsupported methods and framework-style OPTIONS responses. */
+ * work, including unsupported methods and framework-style OPTIONS responses.
+ * EVERY method passes the gate (withRoutedUser): an anonymous caller must
+ * not learn a plugin exists from a 405. The handler then runs inside the
+ * verified user's scope, exactly as proxied routes do. */
 export function createPluginDocumentRoute(transport: Pick<ReturnType<typeof createPluginTransport>, "convertDocument">) {
 	const refusal = (request: Request) => {
 		const error = apiRequestRefusal(request);
@@ -81,12 +87,9 @@ export function createPluginDocumentRoute(transport: Pick<ReturnType<typeof crea
 	};
 	const unsupported = (request: Request) => refusal(request) ?? new Response(null, { status: 405 });
 	return {
-		async POST(request: Request, context: { params: Promise<{ id: string }> }) {
-			const denied = refusal(request);
-			if (denied) return denied;
-			return transport.convertDocument((await context.params).id, request);
-		},
-		OPTIONS: (request: Request) => refusal(request) ?? new Response(null, { status: 204, headers: { Allow: "OPTIONS, POST" } }),
-		GET: unsupported, HEAD: unsupported, PUT: unsupported, PATCH: unsupported, DELETE: unsupported,
+		POST: withRoutedUser(async (request: Request, context: { params: Promise<{ id: string }> }) =>
+			transport.convertDocument((await context.params).id, request)),
+		OPTIONS: withRoutedUser((request: Request) => refusal(request) ?? new Response(null, { status: 204, headers: { Allow: "OPTIONS, POST" } })),
+		GET: withRoutedUser(unsupported), HEAD: withRoutedUser(unsupported), PUT: withRoutedUser(unsupported), PATCH: withRoutedUser(unsupported), DELETE: withRoutedUser(unsupported),
 	};
 }

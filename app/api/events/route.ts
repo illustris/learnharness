@@ -5,11 +5,12 @@
  * subscribes to as the polls retire. The response plumbing lives in the
  * server seam (events-stream.ts); the framework route stays a thin
  * wrapper (the import law; tests drive the seam directly).
+ *
+ * withUser matters here: eventsResponse() captures the requesting user
+ * when it subscribes, so the stream only ever carries that user's events.
  */
-import { eventsResponse } from "@/src/server";
+import { eventsResponse, withUser } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-export function GET(): Response {
-	return eventsResponse();
-}
+export const GET = withUser((): Response => eventsResponse());

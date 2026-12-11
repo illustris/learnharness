@@ -5,10 +5,14 @@
  * through Pi's catalog and public calculator. See that module's header for why /api/jobs stays
  * chat-scoped and untouched.
  */
-import { activityFeed } from "@/src/server";
+import { activityFeed, withUser } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+async function GET_handler() {
 	return Response.json(activityFeed());
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const GET = withUser(GET_handler);

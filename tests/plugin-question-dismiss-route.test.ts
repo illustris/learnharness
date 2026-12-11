@@ -35,7 +35,7 @@ const { applyParkedDismissal, takeParkedDismissal, parkDismissal } = await impor
 const { preparePluginQuestionAnswer, preparePluginQuestionDismissal } = await import("../src/server/plugin-questions.ts");
 const { pendingPluginQuestionOf, newUserMessage, danglingQuestionOf, activeProblemOf } = await import("../src/core/native-messages.ts");
 const { dismissedAnswer } = await import("../src/core/index.ts");
-const { subscribe } = await import("../src/core/events.ts");
+const { subscribe } = await import("../src/core/event-bus.ts");
 const { handleChatInput } = await import("../src/server/chat-handler.ts");
 
 function deferred<T>() {

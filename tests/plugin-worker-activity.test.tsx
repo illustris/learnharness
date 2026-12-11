@@ -28,7 +28,7 @@ const { registerPluginWorkerActivity, pluginWorkerActivities, abortPluginWorkerA
 const { activityFeed } = await import("../src/server/observability.ts");
 const { chatStore } = await import("../src/store/chats.ts");
 const { jobStore } = await import("../src/store/jobs.ts");
-const { subscribe } = await import("../src/core/events.ts");
+const { subscribe } = await import("../src/core/event-bus.ts");
 const { ActivityProvider, ActivitySection, toBlobs } = await import("../components/activity-dock.tsx");
 const { ServerEventsProvider } = await import("../components/server-events.tsx");
 const { POST } = await import("../app/api/activity/abort/route.ts");

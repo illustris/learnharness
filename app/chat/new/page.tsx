@@ -1,6 +1,5 @@
 import { NewSession } from "@/components/new-session";
-import { readSettingsRecord } from "@/src/server";
-import { slotsConfigured } from "@/src/core";
+import { effectiveSlotsConfigured, withUserPage } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
@@ -15,7 +14,7 @@ export const dynamic = "force-dynamic";
  * default); the session the first send creates is stamped from it
  * server-side (per-session models, owner 2026-09-28).
  */
-export default async function NewSessionPage({
+export default withUserPage(async function NewSessionPage({
 	searchParams,
 }: {
 	searchParams: Promise<{ mode?: string }>;
@@ -23,8 +22,8 @@ export default async function NewSessionPage({
 	const { mode } = await searchParams;
 	return (
 		<NewSession
-			initialConfigured={slotsConfigured(readSettingsRecord()?.models)}
+			initialConfigured={effectiveSlotsConfigured()}
 			mode={mode === "practice" ? "practice" : "teach"}
 		/>
 	);
-}
+});

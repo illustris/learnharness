@@ -16,12 +16,12 @@
  * with live legacy Deepgram key presence.
  */
 
-import { readSettingsSnapshot, fileAccessConfigurationError, keyValue } from "@/src/server";
+import { readSettingsSnapshot, fileAccessConfigurationError, hostedMode, keyValue, modelSelectionManaged, withUser } from "@/src/server";
 import { selectedDictationEngine } from "@/src/core";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+async function GET_handler() {
 	const fileAccessError = fileAccessConfigurationError();
 	const { settings, dictationRoutingValid } = readSettingsSnapshot();
 	// Runtime selection, not part of the saved record: only an explicit
@@ -30,5 +30,19 @@ export async function GET() {
 	const dictationEngine = dictationRoutingValid
 		? selectedDictationEngine(settings?.dictation?.engine, Boolean(keyValue("DEEPGRAM_API_KEY")?.trim()))
 		: undefined;
-	return Response.json({ settings, dictationEngine, ...(fileAccessError ? { fileAccessError } : {}) }, { headers: { "Cache-Control": "no-store" } });
+	// Deployment facts the dialog needs (both are static for the process, never
+	// part of the user's record): hosted mode hides the learner-folder editor,
+	// and an operator policy with allowUserModels:false disables model selection.
+	const managed = modelSelectionManaged();
+	return Response.json({
+		settings,
+		dictationEngine,
+		...(fileAccessError ? { fileAccessError } : {}),
+		...(hostedMode() ? { fileAccessManaged: true } : {}),
+		...(managed ? { modelSelectionManaged: true } : {}),
+	}, { headers: { "Cache-Control": "no-store" } });
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const GET = withUser(GET_handler);

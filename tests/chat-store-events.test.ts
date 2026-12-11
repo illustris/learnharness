@@ -20,7 +20,7 @@ const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-chat-store-events-"))
 process.env.LH_DATA_DIR = TMP_DATA;
 
 const { chatStore } = await import("../src/store/chats.ts");
-const { subscribe } = await import("../src/core/events.ts");
+const { subscribe } = await import("../src/core/event-bus.ts");
 
 after(() => {
 	fs.rmSync(TMP_DATA, { recursive: true, force: true });

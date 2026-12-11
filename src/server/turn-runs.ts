@@ -30,6 +30,7 @@
  */
 
 import type { PiTurnHandle } from "./pi/ui-stream.ts";
+import { scopedId } from "../core/user-context.ts";
 
 export interface NativeSettlementFailure {
 	messageId: string;
@@ -56,45 +57,53 @@ function failures(): NonNullable<LhTurnRunsGlobal["__lhTurnFailures"]> {
 }
 
 export function rememberTurnFailure(chatId: string, errorText: string, native?: readonly NativeSettlementFailure[]): void {
-	failures().set(chatId, { errorText, native });
+	const key = scopedId(chatId);
+	failures().set(key, { errorText, native });
 }
 
 export function turnFailure(chatId: string): string | undefined {
-	return failures().get(chatId)?.errorText;
+	const key = scopedId(chatId);
+	return failures().get(key)?.errorText;
 }
 
 export function nativeTurnFailure(chatId: string): readonly NativeSettlementFailure[] | undefined {
-	return failures().get(chatId)?.native;
+	const key = scopedId(chatId);
+	return failures().get(key)?.native;
 }
 
 export function clearTurnFailure(chatId: string): void {
-	failures().delete(chatId);
+	const key = scopedId(chatId);
+	failures().delete(key);
 }
 
 /** Register the chat's running turn (chat-handler, right after the turn
  *  starts). One per chat by construction — the 409 guard. */
 export function registerTurn(chatId: string, handle: PiTurnHandle): void {
-	runs().set(chatId, handle);
+	const key = scopedId(chatId);
+	runs().set(key, handle);
 }
 
 /** Unregister at settle — LAST (after endTurn). Preparation passes its
  * stable outer handle as a fence; ordinary callers retain the default. */
 export function unregisterTurn(chatId: string, ownerHandle?: PiTurnHandle): void {
-	if (ownerHandle && runs().get(chatId) !== ownerHandle) return;
-	runs().delete(chatId);
+	const key = scopedId(chatId);
+	if (ownerHandle && runs().get(key) !== ownerHandle) return;
+	runs().delete(key);
 }
 
 /** The live turn handle for a chat, or undefined — the subscribe endpoint's
  *  and the abort channel's resolution point. */
 export function runningTurn(chatId: string): PiTurnHandle | undefined {
-	return runs().get(chatId);
+	const key = scopedId(chatId);
+	return runs().get(key);
 }
 
 /** The remote kill: any client (original sender, reattached viewer, future
  *  surfaces) may stop a running turn. not_running mirrors abortJob's
  *  honest 409 — there was nothing to abort, the caller refetches. */
 export function abortTurn(chatId: string): { ok: true } | { ok: false; reason: "not_running" } {
-	const handle = runs().get(chatId);
+	const key = scopedId(chatId);
+	const handle = runs().get(key);
 	if (!handle) return { ok: false, reason: "not_running" };
 	handle.abort();
 	return { ok: true };

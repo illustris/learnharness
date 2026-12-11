@@ -24,7 +24,8 @@ import type { PiEngine } from "../src/agent/models.ts";
 const testData = mkdtempSync(join(tmpdir(), "lh-cli-harness-data-"));
 process.env.LH_DATA_DIR = testData;
 after(() => rmSync(testData, { recursive: true, force: true }));
-const { PATHS, SETTINGS_FILE } = await import("../config.ts");
+// Static imports would initialize config before the temporary data root is set.
+const { settingsFile, userPaths } = await import("../config.ts");
 const { readSettings, writeSettings } = await import("../src/store/settings.ts");
 const { LIVE_PROCESS_IDLE_TIMEOUT_MS, liveProcessIdleTimeoutMs } = await import("../src/agent/claude-code/live-processes.ts");
 const { CLAUDE_CODE_MODELS } = await import("../src/agent/claude-code/provider.ts");
@@ -73,8 +74,10 @@ function toAskScenario(): string[] {
 
 function createFakeRun(t: TestContext, scenarios: string[][]): FakeRun {
 	const settings = readSettings();
+	const file = settingsFile();
+	const previous = settings && readFileSync(file);
 	writeSettings({ ...(settings ?? { version: 1 }), claudeCode: { enabled: true } });
-	t.after(() => { if (settings) writeSettings(settings); else rmSync(SETTINGS_FILE, { force: true }); });
+	t.after(() => { if (previous) writeFileSync(file, previous); else rmSync(file, { force: true }); });
 	const dir = mkdtempSync(join(tmpdir(), "claude-code-harness-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	// Satisfy the real presence gate; this marker is NEVER executed. All work
@@ -113,7 +116,8 @@ function createFakeRun(t: TestContext, scenarios: string[][]): FakeRun {
 function createClaudeCodeChat(t: TestContext): string {
 	const chat = chatStore.createChat("Claude Code: question answered later");
 	chatStore.saveSettings(chat.id, { model: { provider: "claude-code", id: "sonnet" } });
-	t.after(() => unlinkSync(join(PATHS.chats, `${chat.id}.json`)));
+	const file = join(userPaths().chats, `${chat.id}.json`);
+	t.after(() => unlinkSync(file));
 
 	return chat.id;
 }
@@ -233,7 +237,7 @@ test("a question answered before the idle timeout continues the waiting CLI proc
 
 	assert.equal(fakeRun.children.length, 1);
 	assert.deepEqual(cliContextWindowOf(chatStore.getChat(chatId)!.messages), { model: "claude-code:sonnet", tokens: 200000 });
-	assert.deepEqual(cliContextWindowOf(JSON.parse(readFileSync(join(PATHS.chats, `${chatId}.json`), "utf8")).messages), { model: "claude-code:sonnet", tokens: 200000 });
+	assert.deepEqual(cliContextWindowOf(JSON.parse(readFileSync(join(userPaths().chats, `${chatId}.json`), "utf8")).messages), { model: "claude-code:sonnet", tokens: 200000 });
 	assert.ok(getLastAssistantText(chatId).includes(ANSWER_TEXT), getLastAssistantText(chatId));
 	await waitForExit(waiting);
 });
@@ -391,11 +395,11 @@ for (const rejection of ["bare-name", "invalid-json"] as const) test(`a send_to_
 	// Inspect the actual outward carriers, not an isolated metadata stripper.
 	// The rejection result is ordinary model-facing feedback; the signal and
 	// skipped tool intent themselves never enter any message shape.
-	const disk = readFileSync(join(PATHS.chats, `${chatId}.json`), "utf8");
+	const disk = readFileSync(join(userPaths().chats, `${chatId}.json`), "utf8");
 	assert.ok(disk.includes(firstQuizId));
 	assert.ok(wire.includes(firstQuizId) && wire.includes(quizId), "subscribed to both responses");
 	assert.ok(modelInputs.some(input => input.includes(firstQuizId) && input.includes(reasonText)), "retry sees the rejected quiz result");
-	const learning = createPluginLearningData({ directory: PATHS.data, chatStore, graphStore,
+	const learning = createPluginLearningData({ directory: userPaths().data, chatStore, graphStore,
 		isBusy: isTurnRunning, isCompacting: () => false, readMetadata: () => null });
 	const pluginRecord = learning.getSession(chatId);
 	assert.deepEqual(pluginRecord?.messages, messages);

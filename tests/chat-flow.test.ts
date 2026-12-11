@@ -41,6 +41,8 @@ import { danglingQuestionOf, endsInDismissal, needsContinuation, newAnswerResult
 import { projectView } from "../src/core/view.ts";
 import type { PiEngine } from "../src/agent/models.ts";
 import type { LhMessage } from "../src/core/native-messages.ts";
+import * as chatSettingsRoute from "../app/api/chats/[id]/settings/route.ts";
+import { userPaths } from "../config.ts";
 
 // Route-level pin (the chat-birth-stamp pattern): the dismiss route's
 // handler, driven directly. Env is the runner's (the same the static
@@ -49,8 +51,6 @@ const dismissRoute = await import("../app/api/chats/[id]/dismiss/route.ts");
 const steerRoute = await import("../app/api/chats/[id]/steer/route.ts");
 const streamRoute = await import("../app/api/chats/[id]/stream/route.ts");
 const recordRoute = await import("../app/api/chats/[id]/route.ts");
-const chatSettingsRoute = await import("../app/api/chats/[id]/settings/route.ts");
-import { PATHS } from "../config.ts";
 
 // The key-presence turn gate (provider-key interlude, 2026-09-25): scripted
 // turns pin openrouter per chat — the gate reads env-first truth, so the
@@ -268,7 +268,7 @@ const createdChats: string[] = [];
 after(() => {
 	for (const id of createdChats) {
 		try {
-			fs.unlinkSync(path.join(PATHS.chats, `${id}.json`));
+			fs.unlinkSync(path.join(userPaths().chats, `${id}.json`));
 		} catch {
 			/* already gone */
 		}

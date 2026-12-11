@@ -9,7 +9,7 @@ import {
 } from "../core/plugin-questions.ts";
 import type { NativePluginQuestionDefinition } from "../agent/plugin-question-tools.ts";
 import type { ChatStore } from "../core/ports.ts";
-import { emit } from "../core/events.ts";
+import { emit } from "../core/event-bus.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 import { getPluginHost } from "./plugins.ts";
 import { projectNativePoseMessages } from "./antigravity-pose.ts";

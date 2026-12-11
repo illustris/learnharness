@@ -20,10 +20,10 @@
  * dismissals retain the client-abort contract; plugin dismissals validate
  * the current saved occurrence, then park and abort the owner here.
  */
-import { assertPluginQuestionInputAllowed, ChatInputError, dismissAppends, emit, parseDismissInput } from "@/src/core";
-import { abortTurn, getChat, isTurnRunning, parkDismissal, stores, preparePluginQuestionDismissal, reconcilePluginQuestionCompatibility } from "@/src/server";
+import { assertPluginQuestionInputAllowed, ChatInputError, dismissAppends, parseDismissInput } from "@/src/core";
+import { abortTurn, emit, getChat, isTurnRunning, parkDismissal, stores, preparePluginQuestionDismissal, reconcilePluginQuestionCompatibility, withUser } from "@/src/server";
 
-export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
+async function POST_handler(req: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
 	const { id } = await ctx.params;
 	await reconcilePluginQuestionCompatibility(stores.chatStore, id);
 	let chat = getChat(id);
@@ -80,3 +80,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 	emit("record-changed", { chatId: id });
 	return Response.json({ ok: true });
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const POST = withUser(POST_handler);

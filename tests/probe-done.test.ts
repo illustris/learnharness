@@ -17,7 +17,7 @@ import { hasProbeDone, type LhMessage } from "../src/core/native-messages.ts";
 import { phaseAt3Lh } from "../src/core/phases.ts";
 import { HANDOFF_TEXT } from "../src/core/contracts.ts";
 import { chatStore } from "../src/store/chats.ts";
-import { PATHS } from "../config.ts";
+import {PATHS, userPaths } from "../config.ts";
 
 const dataDir = PATHS.data;
 fs.mkdirSync(dataDir, { recursive: true });
@@ -26,7 +26,7 @@ const createdChats: string[] = [];
 after(() => {
 	for (const id of createdChats) {
 		try {
-			fs.unlinkSync(path.join(PATHS.chats, `${id}.json`));
+			fs.unlinkSync(path.join(userPaths().chats, `${id}.json`));
 		} catch {
 			/* scratch cleanup, best effort */
 		}

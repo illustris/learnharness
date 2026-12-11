@@ -34,6 +34,7 @@ import { HostContentRootContext, HostRouteLifetimeProvider } from "@/components/
 import { isInteractionScopeEligible } from "@/components/plugin-input-focus";
 import { InteractionLayersProvider, useInteractionLayers, useOptionalInteractionLayers } from "@/components/interaction-layers";
 import { StartupMessage, type StartupMessageOffer } from "@/components/startup-message";
+import { UserChip } from "@/components/user-chip";
 
 /**
  * Toggleable sidebar — NOT a modal drawer: no backdrop, no focus theft. It
@@ -1073,6 +1074,10 @@ function SessionsSidebar() {
 							</button>
 						</Hint>
 					</div>
+					{/* Hosted mode only (renders nothing otherwise): who is signed
+					    in, and the way out — the last row of the bottom-pinned
+					    block, beneath Settings, so the sidebar's own rows are untouched. */}
+					<UserChip />
 				</div>
 
 				{/* The context menu (wave 6 + the extraction-UX redesign): the

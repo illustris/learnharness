@@ -1,5 +1,5 @@
 import path from "node:path";
-import { DICTATION_MODELS_DIR } from "../../../config.ts";
+import { dictationModelsDir } from "../../../config.ts";
 import type { LocalSttStatus } from "../../core/local-stt.ts";
 import { createLocalSttModel, PARAKEET_V3, type LocalSttModel } from "./model.ts";
 import { createLocalTranscriber, type LocalTranscriber } from "./runtime.ts";
@@ -10,14 +10,18 @@ export interface LocalSttDeps {
 	removal?: Promise<void>;
 }
 
-// The gate and child must be shared across route bundles and dev reloads.
+// Share the gate and child across bundles, but never across user roots.
 const GLOBAL_KEY = Symbol.for("learnharness.localStt");
 function localSttDeps(): LocalSttDeps {
-	const store = globalThis as unknown as Record<symbol, LocalSttDeps | undefined>;
-	return (store[GLOBAL_KEY] ??= {
-		model: createLocalSttModel({ spec: PARAKEET_V3, dir: path.join(/* turbopackIgnore: true */ DICTATION_MODELS_DIR, PARAKEET_V3.id) }),
-		transcriber: createLocalTranscriber(),
-	});
+	const store = globalThis as unknown as Record<symbol, Map<string, LocalSttDeps> | undefined>;
+	const byDirectory = store[GLOBAL_KEY] ??= new Map<string, LocalSttDeps>();
+	const dir = path.join(/* turbopackIgnore: true */ dictationModelsDir(), PARAKEET_V3.id);
+	let deps = byDirectory.get(dir);
+	if (!deps) {
+		deps = { model: createLocalSttModel({ spec: PARAKEET_V3, dir }), transcriber: createLocalTranscriber() };
+		byDirectory.set(dir, deps);
+	}
+	return deps;
 }
 
 const headers = { "Cache-Control": "no-store" };

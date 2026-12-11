@@ -4,10 +4,12 @@ import { inspectAntigravityInstallation } from "../agent/antigravity/installatio
 import { ANTIGRAVITY_MINIMUM_VERSION, type AntigravityStatus } from "../core/contracts/antigravity.ts";
 import { settingsStore } from "../store/settings.ts";
 import { initAuthEnv } from "./keys.ts";
+import { hostedMode } from "./hosted-config.ts";
 
 /** Fresh admission state, not a process-wide cache. */
 export function antigravityEnabled(): boolean {
-	return settingsStore.readSettings()?.antigravity?.enabled === true;
+	// A native CLI session and its credentials belong to the server account.
+	return !hostedMode() && settingsStore.readSettings()?.antigravity?.enabled === true;
 }
 
 interface CatalogCache {

@@ -1,5 +1,6 @@
 import { NATIVE_SUBSCRIPTIONS } from "../core/contracts/subscriptions.ts";
 import { subscriptionRequestOrigin } from "./desktop-access.ts";
+import { hostedMode } from "./hosted-config.ts";
 import { webSubscriptionOwner, webSubscriptionsEnabled, webSubscriptionStatus } from "./web-subscriptions.ts";
 
 // Lives in desktop-access.ts so proxy.ts can share it without loading the
@@ -41,6 +42,15 @@ export async function subscriptionControlsResponse(request: Request): Promise<Re
 		const providerId = fields.providerId;
 		if (providerId !== "chatgpt" && !NATIVE_SUBSCRIPTIONS.some((provider) => provider.providerId === providerId)) return error("Unsupported connection.", 400);
 		const allowed = providerId === "chatgpt" ? ["login", "cancel", "select", "disconnect", "logout", "consent"] : ["login", "cancel", "respond", "open", "retry", "disconnect", "consent"];
+		// HOSTED MODE: ChatGPT sign-in is not available. pi-ai binds ONE fixed
+		// loopback callback port per process for it, so concurrent per-user
+		// sign-ins would collide — one user's callback could land in another's
+		// pending login. Copilot and Grok use device codes (no port) and keep
+		// working. Only STARTING a sign-in is refused; reading status and
+		// disconnecting stay available so an existing state remains manageable.
+		if (hostedMode() && providerId === "chatgpt" && fields.op === "login") {
+			return error("ChatGPT sign-in is not available in hosted mode.", 403);
+		}
 		if (typeof fields.op !== "string" || !allowed.includes(fields.op)) return error("Unsupported control.", 400);
 		return Response.json(await webSubscriptionOwner().control(providerId as string, fields, subscriptionRequestOrigin(request)!), { headers: HEADERS });
 	} catch {

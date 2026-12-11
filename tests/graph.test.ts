@@ -27,7 +27,9 @@ import { deriveView, getGraph, graphSnapshot, mergeFindings, type GraphDeps } fr
 import { coverageSlots } from "../src/core/coverage.ts";
 import { graphStore } from "../src/store/graph.ts";
 import { chatStore } from "../src/store/chats.ts";
-import { GRAPH_FORMAT_FILE, LEDGER_FILES, PATHS, SOURCES_FILE } from "../config.ts";
+import { PATHS, ledgerFiles, graphFormatFile, sourcesFile, userPaths } from "../config.ts";
+const LEDGER_FILES = ledgerFiles();
+const SOURCES_FILE = sourcesFile();
 import { CURRENT_GRAPH_FORMAT_VERSION } from "../src/core/contracts/graph.ts";
 
 /** The wired fs adapters, exactly what src/server/stores.ts passes in production. */
@@ -47,7 +49,7 @@ const LEDGER_PATHS = [...Object.values(LEDGER_FILES), SOURCES_FILE];
 const backups: Array<{ file: string; bak: string }> = [];
 const createdChats: string[] = [];
 
-fs.mkdirSync(PATHS.graph, { recursive: true });
+fs.mkdirSync(userPaths().graph, { recursive: true });
 for (const file of LEDGER_PATHS) {
 	if (fs.existsSync(file)) {
 		const bak = `${file}.w5test.bak`;
@@ -67,7 +69,7 @@ after(() => {
 	for (const { file, bak } of backups) fs.renameSync(bak, file);
 	for (const id of createdChats) {
 		try {
-			fs.unlinkSync(`${PATHS.chats}/${id}.json`);
+			fs.unlinkSync(`${userPaths().chats}/${id}.json`);
 		} catch {
 			/* already gone */
 		}
@@ -559,19 +561,19 @@ describe("the merger (mergeFindings)", () => {
 	});
 
 	it("refuses a newer graph format before resolving source paths and leaves stored bytes untouched", () => {
-		const original = fs.existsSync(GRAPH_FORMAT_FILE) ? fs.readFileSync(GRAPH_FORMAT_FILE) : null;
+		const original = fs.existsSync(graphFormatFile()) ? fs.readFileSync(graphFormatFile()) : null;
 		const newer = Buffer.from(JSON.stringify({ version: CURRENT_GRAPH_FORMAT_VERSION + 1 }));
-		fs.writeFileSync(GRAPH_FORMAT_FILE, newer);
+		fs.writeFileSync(graphFormatFile(), newer);
 		let sourceReads = 0;
 		try {
 			assert.throws(() => graphSnapshot({ chatStore, graphStore: {
 				...graphStore, readSources: () => { sourceReads++; return graphStore.readSources(); },
 			} }), /older than its data/);
 			assert.equal(sourceReads, 0, "the existing node-read guard still refuses before the new lookup map is built");
-			assert.deepEqual(fs.readFileSync(GRAPH_FORMAT_FILE), newer, "snapshot reads never rewrite the format stamp");
+			assert.deepEqual(fs.readFileSync(graphFormatFile()), newer, "snapshot reads never rewrite the format stamp");
 		} finally {
-			if (original === null) fs.rmSync(GRAPH_FORMAT_FILE);
-			else fs.writeFileSync(GRAPH_FORMAT_FILE, original);
+			if (original === null) fs.rmSync(graphFormatFile());
+			else fs.writeFileSync(graphFormatFile(), original);
 		}
 	});
 
@@ -720,7 +722,7 @@ describe("graph ledger store", () => {
 		// A torn append and a pre-name-pivot node (old schema: description, no
 		// name) — both skipped by the strict guard.
 		fs.appendFileSync(
-			LEDGER_FILES.nodes,
+			ledgerFiles().nodes,
 			`{not json}\n${JSON.stringify({ id: "legacy", statement: "Legacy shape", description: "Old schema.", aliases: [], createdAt: "2026-08-22T00:00:00.000Z", provenance: [] })}\n`,
 			"utf-8",
 		);
@@ -742,7 +744,7 @@ describe("graph ledger store", () => {
 				createdAt: "2026-08-22T00:00:00.000Z",
 				provenance: [{ chatId: "chat_c", messageId: msgId }],
 			});
-		fs.appendFileSync(LEDGER_FILES.nodes, `${line("m1")}\n${line("m2")}\n`, "utf-8");
+		fs.appendFileSync(ledgerFiles().nodes, `${line("m1")}\n${line("m2")}\n`, "utf-8");
 		const lines = graphStore.readNodes().filter((n) => n.id === "n_linktest");
 		assert.equal(lines.length, 2, "the store returns raw lines, one per append");
 		const merged = getGraph(graphStore).nodes.find((n) => n.id === "n_linktest")!;
@@ -869,7 +871,7 @@ describe("session deletion (deleteChatTraces + deleteChatSession, wave 6)", () =
 		assert.deepEqual(snapshot.nodeSessions[xId], [dB.id]);
 		assert.ok(snapshot.sessions[dB.id] && !snapshot.sessions[dA.id]);
 		// Atomic rewrites left no temp files, and appends still work.
-		assert.equal(fs.readdirSync(PATHS.graph).filter((f) => f.includes(".tmp-")).length, 0);
+		assert.equal(fs.readdirSync(userPaths().graph).filter((f) => f.includes(".tmp-")).length, 0);
 		const nodesBefore = graphStore.readNodes().length;
 		// Foreign provenance: the probe is another chat's data, so later
 		// deletions must leave it untouched (the foreign-data doctrine).
@@ -1077,7 +1079,7 @@ describe("single-node deletion (deleteNodeTraces + deleteGraphNode, node interlu
 		assert.equal(positions["arg_dead_keep"], undefined, "the dying chains' imp-node positions die too");
 		assert.equal(positions["arg_keep_dead"], undefined);
 		// Atomic rewrites left no temp files.
-		assert.equal(fs.readdirSync(PATHS.graph).filter((f) => f.includes(".tmp-")).length, 0);
+		assert.equal(fs.readdirSync(userPaths().graph).filter((f) => f.includes(".tmp-")).length, 0);
 		// Idempotent: a second run finds no node — null.
 		assert.equal(deleteNodeTraces(graphStore, "n_dead"), null);
 	});

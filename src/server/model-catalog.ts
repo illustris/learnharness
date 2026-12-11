@@ -28,6 +28,12 @@ import { nativeSubscriptionId, nativeSubscriptionConnected, nativeSubscriptionMo
 import { LITELLM_PROVIDER_ID, refreshLiteLLMModels } from "../agent/litellm.ts";
 
 export async function refreshConnectionCatalog(provider?: string, { notifyCatalogReaders = true } = {}): Promise<void> {
+	// Operator LiteLLM endpoints declare no model list: their catalog is
+	// DISCOVERED. Refresh into the CALLING user's collection (piModels() is
+	// user-aware); the network fetch is shared per endpoint.
+	const operatorLitellm = (loadOperatorModels()?.endpoints ?? [])
+		.filter((endpoint) => endpoint.type === "litellm" && (!provider || endpoint.id === provider))
+		.map((endpoint) => endpoint.id);
 	await Promise.all([
 		// The subscription bridge still trusts only the bundled OpenAI catalog.
 		!provider || provider === "chatgpt" ? refreshChatGPTModels(getBuiltinModels("openai").filter((m): m is Model<"openai-responses"> => m.api === "openai-responses"), notifyCatalogReaders) : Promise.resolve(),
@@ -36,6 +42,7 @@ export async function refreshConnectionCatalog(provider?: string, { notifyCatalo
 		// or its dedicated status route waits for it, never the shared picker.
 		provider === ANTIGRAVITY_PROVIDER ? refreshAntigravityCatalog() : Promise.resolve(),
 		!provider || provider === LITELLM_PROVIDER_ID ? refreshLiteLLMModels(piModels()) : Promise.resolve(),
+		...operatorLitellm.map((id) => refreshLiteLLMModels(piModels(), id)),
 	]);
 }
 function connectionModel(provider: string, id: string): Model<Api> | undefined {
@@ -47,6 +54,7 @@ function connectionProviderIds(): string[] { return [...piModels().getProviders(
 import { settingsStore } from "../store/settings.ts";
 import { effectiveSettings } from "./stores.ts";
 import { providerKeyPresent } from "./keys.ts";
+import { loadOperatorModels, operatorKeyPresent } from "./operator-models.ts";
 import type { ChatSettings } from "../core/contracts/chat.ts";
 import type {
 	CatalogDefaults,
@@ -154,6 +162,15 @@ export function catalogSlots(): SlotPins {
 	return pins;
 }
 
+/** Are all three EFFECTIVE slots filled? The pages' setup CTA keys on this.
+ *  Unlike core's slotsConfigured(record.models) — which reads the raw record —
+ *  this counts the OPERATOR's slots (hosted mode), so a user who configured
+ *  nothing is not told to set up models the operator already provides. */
+export function effectiveSlotsConfigured(): boolean {
+	const slots = effectiveSettings().models;
+	return Boolean(slots.strong && slots.cheap && slots.vision);
+}
+
 /** The providers surface (model slots wave, 2026-09-20): one row per
  *  plain-key model provider (core/auth-keys.ts's pi-ai-derived table),
  *  with keyPresent read env-wins through the keys seam, fresh per call —
@@ -174,6 +191,10 @@ export function catalogProviders(): CatalogProvider[] {
 		...(customProviderUsable(effectiveSettings().customProvider)
 			? [{ id: CUSTOM_PROVIDER.id, envVar: CUSTOM_PROVIDER.envVar, keyPresent: customProviderAvailable() }]
 			: []),
+		// Operator endpoints (hosted mode): one row each. keyPresent is the
+		// OPERATOR's key; envVar is blank so the Keys page offers no editor for
+		// it (C7 — the key is never a user's to supply or see).
+		...(loadOperatorModels()?.endpoints ?? []).map((endpoint) => ({ id: endpoint.id, envVar: "", keyPresent: operatorKeyPresent(endpoint) })),
 	]).sort((a, b) => a.id.localeCompare(b.id));
 }
 

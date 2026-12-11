@@ -4,12 +4,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { AUTH_FILE } from "../../config.ts";
+import { authFile } from "../../config.ts";
 import { createChatGPT, fileStore } from "../../electron/chatgpt.cjs";
 import { createSubscriptions } from "../../electron/subscriptions.cjs";
 import { chatGPTControl } from "../../electron/chatgpt-ipc.cjs";
 import { subscriptionControl } from "../../electron/subscription-ipc.cjs";
-import { emit } from "../core/events.ts";
+import { emit } from "../core/event-bus.ts";
+import { hostedMode } from "./hosted-config.ts";
 import type { ChatGPTStatus } from "../core/contracts/chatgpt.ts";
 import type { NativeSubscriptionSnapshot } from "../core/contracts/subscriptions.ts";
 import { configureWebSubscriptionRuntime, publishWebSubscriptionPacket, webSubscriptionsEnabled, type SubscriptionRuntimeChannel as Channel, type SubscriptionRuntimePacket as Packet } from "../agent/subscription-runtime.ts";
@@ -97,7 +98,7 @@ export function webSubscriptionOwner() {
 	if (!webSubscriptionsEnabled()) throw new Error("Web subscription controls are unavailable in desktop-owned mode.");
 	const state = registry();
 	if (!state.owner) {
-		state.owner = createWebSubscriptionOwner({ directory: path.dirname(AUTH_FILE), onPacket: publish });
+		state.owner = createWebSubscriptionOwner({ directory: path.dirname(authFile()), onPacket: publish });
 		process.once("exit", () => state.owner?.close());
 	}
 	return state.owner;
@@ -120,8 +121,15 @@ export async function webSubscriptionRequest<T>(channel: Channel, op: string, fi
 }
 configureWebSubscriptionRuntime(webSubscriptionRequest);
 
+/** ChatGPT sign-in's reason in hosted mode — the status carries it so the
+ *  Providers row can say so up front (the control route refuses the same). */
+export const CHATGPT_HOSTED_UNAVAILABLE = "ChatGPT sign-in is not available in hosted mode.";
+
 export async function webSubscriptionStatus(): Promise<{ chatgpt: ChatGPTStatus; native: NativeSubscriptionSnapshot["statuses"] }> {
 	const owner = webSubscriptionOwner();
 	const [chatgpt, native] = await Promise.all([owner.chatgpt.status(), owner.native.status()]);
-	return { chatgpt, native };
+	// HOSTED MODE: the row shows why sign-in is unavailable instead of letting
+	// the user discover it only by failing. No sign-in can be pending here, so
+	// no real connection error can be overwritten.
+	return { chatgpt: hostedMode() && !chatgpt.pending ? { ...chatgpt, error: chatgpt.error ?? CHATGPT_HOSTED_UNAVAILABLE } : chatgpt, native };
 }

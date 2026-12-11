@@ -65,8 +65,9 @@ import { getGraph, mergeFindings, simplifyChains } from "../src/core/graph.ts";
 import { ModelsNotConfiguredError, ProviderKeyMissingError, providerKeyMissing, type ModelSlotName } from "../src/core/settings.ts";
 import { coverageOf, coverageSlots, messageViewLines } from "../src/core/coverage.ts";
 import { chatStore } from "../src/store/chats.ts";
-import { subscribe } from "../src/core/events.ts";
-import { PATHS } from "../config.ts";
+import { subscribe  } from "../src/core/event-bus.ts";
+
+import {PATHS, userPaths } from "../config.ts";
 
 // ─── fixtures ────────────────────────────────────────────────────────────────
 
@@ -232,7 +233,7 @@ function fixtureChat() {
 after(() => {
 	for (const id of createdChats) {
 		try {
-			fs.unlinkSync(`${PATHS.chats}/${id}.json`);
+			fs.unlinkSync(`${userPaths().chats}/${id}.json`);
 		} catch {
 			/* already gone */
 		}

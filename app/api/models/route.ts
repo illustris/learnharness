@@ -1,4 +1,4 @@
-import { modelCatalogHttp, refreshConnectionCatalog, refreshModelCatalog } from "@/src/server";
+import { modelCatalogHttp, refreshConnectionCatalog, refreshModelCatalog, withUser } from "@/src/server";
 import type { ModelCatalogHttpRefreshResponse } from "@/src/core";
 
 const headers = { "Cache-Control": "no-store" };
@@ -9,7 +9,7 @@ const headers = { "Cache-Control": "no-store" };
  * model's supported thinking levels. Reads bundled and locally saved
  * metadata; the existing connection catalogs still refresh independently.
  */
-export async function GET() {
+async function GET_handler() {
 	// This response already refreshes its catalog readers. Still publish connection
 	// status/authority changes, but don't invalidate the read that requested them.
 	await refreshConnectionCatalog(undefined, { notifyCatalogReaders: false });
@@ -17,9 +17,14 @@ export async function GET() {
 }
 
 /** Only this explicit action may contact pi.dev. The API Proxy guards it. */
-export async function POST() {
+async function POST_handler() {
 	let outcome;
 	try { outcome = await refreshModelCatalog(); }
 	catch { return Response.json({ error: "Model catalog refresh failed" }, { status: 502, headers }); }
 	return Response.json({ outcome, catalog: modelCatalogHttp() } satisfies ModelCatalogHttpRefreshResponse, { headers });
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const GET = withUser(GET_handler);
+export const POST = withUser(POST_handler);

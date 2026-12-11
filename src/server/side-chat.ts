@@ -3,7 +3,8 @@
  * Every main request captures new raw activity across all threads. Delivery
  * is append-only; a live helper never delays the teacher. */
 import { createHash, randomUUID } from "node:crypto";
-import { emit } from "../core/events.ts";
+import { emit } from "../core/event-bus.ts";
+import { scopedId } from "../core/user-context.ts";
 import type { ChatRecord, SideChatMessage, SideChatThread } from "../core/contracts.ts";
 import type { ChatStore } from "../core/ports.ts";
 import { failedOutputCallIds, newMessageId, userFacingTextOf } from "../core/native-messages.ts";
@@ -69,14 +70,14 @@ export interface SideChatService {
 	stopAll(chatId: string): void;
 	settled(chatId: string, threadId: string): Promise<void>;
 }
-const runKey = (chatId: string, threadId: string) => `${chatId}\u0000${threadId}`;
+const runKey = (scoped: string, threadId: string) => `${scoped}\u0000${threadId}`;
 const encoder = new TextEncoder();
 const NATIVE_SIDE_SETTLEMENT_ERROR = "This Antigravity side answer is saved, but its native continuation is not synchronized.";
-const nativeSideOwner = (chatId: string, thread: SideChatThread) => JSON.stringify(["side-thread", chatId, thread.id, thread.createdAt, thread.anchor]);
+const nativeSideOwner = (scoped: string, thread: SideChatThread) => JSON.stringify(["side-thread", scoped, thread.id, thread.createdAt, thread.anchor]);
 // Bind the exact saved tail (and its prefix), not a reusable answer id or
 // a missing reference. Ignore open/closed state, which isn't the occurrence.
-const sideSettlementOccurrence = (record: ChatRecord, thread: SideChatThread) => createHash("sha256")
-	.update(JSON.stringify([record.createdAt, nativeSideOwner(record.id, thread), thread.messages])).digest("hex");
+const sideSettlementOccurrence = (scoped: string, record: ChatRecord, thread: SideChatThread) => createHash("sha256")
+	.update(JSON.stringify([record.createdAt, nativeSideOwner(scoped, thread), thread.messages])).digest("hex");
 function withNativeSideSettlementError(thread: SideChatThread): SideChatThread {
 	return { ...thread, messages: [...thread.messages.slice(0, -1), { ...thread.messages.at(-1)!, error: NATIVE_SIDE_SETTLEMENT_ERROR }] };
 }
@@ -96,25 +97,26 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 	const announce = (chatId: string) => emit("side-chats-changed", { chatId });
 	function read(chatId: string): ChatRecord | null {
 		const record = deps.chatStore.getChat(chatId);
-		if (!record) unsavedSettlementErrors.delete(chatId);
+		if (!record) unsavedSettlementErrors.delete(scopedId(chatId));
 		return record;
 	}
-	function clearSettlementError(chatId: string, threadId: string): void {
-		const failures = unsavedSettlementErrors.get(chatId);
-		if (failures?.delete(threadId) && !failures.size) unsavedSettlementErrors.delete(chatId);
+	function clearSettlementError(scoped: string, threadId: string): void {
+		const failures = unsavedSettlementErrors.get(scoped);
+		if (failures?.delete(threadId) && !failures.size) unsavedSettlementErrors.delete(scoped);
 	}
 	function projectThreads(record: ChatRecord): SideChatThread[] {
 		const threads = record.sideChats ?? [];
-		const failures = unsavedSettlementErrors.get(record.id);
+		const scoped = scopedId(record.id);
+		const failures = unsavedSettlementErrors.get(scoped);
 		if (!failures) return threads;
 		const matched = new Set<string>();
 		const projected = threads.map(thread => {
 			const occurrence = failures.get(thread.id);
-			if (!occurrence || sideSettlementOccurrence(record, thread) !== occurrence) return thread;
+			if (!occurrence || sideSettlementOccurrence(scoped, record, thread) !== occurrence) return thread;
 			matched.add(thread.id);
 			return withNativeSideSettlementError(thread);
 		});
-		for (const threadId of failures.keys()) if (!matched.has(threadId)) clearSettlementError(record.id, threadId);
+		for (const threadId of failures.keys()) if (!matched.has(threadId)) clearSettlementError(scoped, threadId);
 		return projected;
 	}
 	function selectionStillCurrent(record: ChatRecord, engine: SideEngine): boolean {
@@ -133,11 +135,12 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 	}
 
 	function list(chatId: string) {
+		const scoped = scopedId(chatId);
 		const record = read(chatId);
 		if (!record) return null;
 		const answering: Record<string, string> = {};
 		for (const thread of record.sideChats ?? []) {
-			const run = runs.get(runKey(chatId, thread.id));
+			const run = runs.get(runKey(scoped, thread.id));
 			if (run) answering[thread.id] = run.text;
 		}
 		return { threads: projectThreads(record), answering };
@@ -180,13 +183,15 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 	}
 
 	function watch(chatId: string, threadId: string): Response {
+		const scoped = scopedId(chatId);
 		const record = read(chatId);
 		if (!record) return Response.json({ error: "Unknown chat" }, { status: 404 });
 		const thread = projectThreads(record).find((entry) => entry.id === threadId);
-		return thread ? responseFor(chatId, thread, runs.get(runKey(chatId, threadId))) : Response.json({ error: "Unknown side conversation" }, { status: 404 });
+		return thread ? responseFor(chatId, thread, runs.get(runKey(scoped, threadId))) : Response.json({ error: "Unknown side conversation" }, { status: 404 });
 	}
 
 	async function ask(chatId: string, input: SideAskInput): Promise<Response> {
+		const scoped = scopedId(chatId);
 		await deps.beforeAsk?.(chatId);
 		const initial = read(chatId);
 		if (!initial) return Response.json({ error: "Unknown chat" }, { status: 404 });
@@ -221,7 +226,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 			}
 		}
 		const publicTarget = publicThreads.find(entry => entry.id === target.id) ?? target;
-		const key = runKey(chatId, target.id);
+		const key = runKey(scoped, target.id);
 		const active = runs.get(key);
 		if (input.requestId && (active?.operationId === input.requestId || target.messages.some((message) => message.id === input.requestId || message.requestId === input.requestId))) {
 			return responseFor(chatId, publicTarget, active);
@@ -238,7 +243,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 					// UI-only error cannot authorize omitting otherwise saved
 					// successful text from the native retry's canonical input.
 					if (!saveNativeSideSettlementError(chatId, target, publicTarget)) return Response.json({ error: "Could not save the previous side answer's failure. Try again when storage is available." }, { status: 503 });
-					clearSettlementError(chatId, target.id);
+					clearSettlementError(scoped, target.id);
 					thread = publicTarget;
 				}
 				// Keep failed evidence in durable/UI history; omit only from this retry request.
@@ -272,9 +277,9 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 		const stored = deps.chatStore.updateSideChats(chatId, (current) => current.some((entry) => entry.id === thread.id)
 			? current.map((entry) => entry.id === thread.id ? thread : entry) : [...current, thread], writeOptions);
 		if (!stored) return Response.json({ error: "Unknown chat" }, { status: 404 });
-		clearSettlementError(chatId, thread.id);
-		const nativeKey = JSON.stringify(["side-thread", nativeNamespace, chatId, thread.id]);
-		const nativeOwner = nativeSideOwner(chatId, thread);
+		clearSettlementError(scoped, thread.id);
+		const nativeKey = JSON.stringify(["side-thread", nativeNamespace, scoped, thread.id]);
+		const nativeOwner = nativeSideOwner(scoped, thread);
 		const run: SideRun = {
 			controller: new AbortController(), text: "", answerId: newMessageId(), updatedAt: new Date().toISOString(),
 			model: `${engine.model.provider}:${engine.model.id}`, operationId: input.requestId,
@@ -348,7 +353,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 				const current = finalParent?.sideChats?.find(entry => entry.id === thread.id);
 				const actualLast = current?.messages.at(-1);
 				let terminal = !native ? settledThread : undefined;
-				if (finalParent && finalParent.createdAt === record.createdAt && settledThread && current && nativeSideOwner(chatId, current) === nativeOwner && actualLast?.id === run.answerId && JSON.stringify(current.messages) === JSON.stringify(settledThread.messages)) {
+				if (finalParent && finalParent.createdAt === record.createdAt && settledThread && current && nativeSideOwner(scoped, current) === nativeOwner && actualLast?.id === run.answerId && JSON.stringify(current.messages) === JSON.stringify(settledThread.messages)) {
 					terminal = current;
 					// A settings/rewrite can invalidate a published ref during
 					// retirement. Preserve the actual answer even if settling
@@ -356,9 +361,9 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 					if (actualLast.error === undefined && !actualLast.stopped && (!nativePublished || !selectionStillCurrent(finalParent, engine) || !verifyAcpResumePrefix({ owner: nativeOwner, reference: deps.chatStore.getSideAntigravityResume(chatId, current.id), messages: sideNativeMessages(current.messages, engine), modelId: engine.model.id, thinkingLevel: engine.level ?? "off" }))) {
 						terminal = withNativeSideSettlementError(current);
 						if (!saveNativeSideSettlementError(chatId, current, terminal)) {
-							const failures = unsavedSettlementErrors.get(chatId) ?? new Map<string, string>();
-							failures.set(current.id, sideSettlementOccurrence(finalParent, current));
-							unsavedSettlementErrors.set(chatId, failures);
+							const failures = unsavedSettlementErrors.get(scoped) ?? new Map<string, string>();
+							failures.set(current.id, sideSettlementOccurrence(scoped, finalParent, current));
+							unsavedSettlementErrors.set(scoped, failures);
 						}
 					}
 				}
@@ -373,9 +378,10 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 	}
 
 	function snapshot(chatId: string): SideChatThread[] {
-		const record = deps.chatStore.getChat(chatId);
+		const scoped = scopedId(chatId);
+		const record = read(chatId);
 		return (record?.sideChats ?? []).map((thread) => {
-			const run = runs.get(runKey(chatId, thread.id));
+			const run = runs.get(runKey(scoped, thread.id));
 			const messages = run ? [...thread.messages, {
 				id: run.answerId, role: "assistant" as const, text: run.text, at: run.updatedAt, model: run.model, pending: true,
 			}] : [...thread.messages];
@@ -383,34 +389,37 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 		});
 	}
 	function setOpen(chatId: string, threadId: string, open: boolean) {
+		const scoped = scopedId(chatId);
 		let found: SideChatThread | undefined;
 		const stored = deps.chatStore.updateSideChats(chatId, (current) => current.map((thread) => {
 			if (thread.id !== threadId) return thread;
 			found = { ...thread, open }; return found;
 		}));
 		if (!stored) {
-			unsavedSettlementErrors.delete(chatId);
+			unsavedSettlementErrors.delete(scoped);
 			return "unknown-chat" as const;
 		}
 		if (!found) {
-			clearSettlementError(chatId, threadId);
+			clearSettlementError(scoped, threadId);
 			return "unknown-thread" as const;
 		}
-		const record = unsavedSettlementErrors.has(chatId) ? read(chatId) : null;
+		const record = unsavedSettlementErrors.has(scoped) ? read(chatId) : null;
 		announce(chatId);
 		return (record && projectThreads(record).find(thread => thread.id === threadId)) ?? found;
 	}
 	function stop(chatId: string, threadId: string): boolean {
-		const run = runs.get(runKey(chatId, threadId));
+		const scoped = scopedId(chatId);
+		const run = runs.get(runKey(scoped, threadId));
 		if (!run) return false;
 		run.controller.abort(); return true;
 	}
 	function stopAll(chatId: string): void {
-		unsavedSettlementErrors.delete(chatId);
-		for (const [key, run] of runs) if (key.startsWith(`${chatId}\u0000`)) run.controller.abort();
+		const scoped = scopedId(chatId);
+		unsavedSettlementErrors.delete(scoped);
+		for (const [key, run] of runs) if (key.startsWith(`${scoped}\u0000`)) run.controller.abort();
 	}
 	return { list, projectThreads, ask, watch, snapshot, setOpen, stop, stopAll,
-		settled: (chatId, threadId) => runs.get(runKey(chatId, threadId))?.settled ?? Promise.resolve() };
+		settled: (chatId, threadId) => runs.get(runKey(scopedId(chatId), threadId))?.settled ?? Promise.resolve() };
 }
 
 async function productionEngineFor(record: ChatRecord): Promise<SideEngine | Response> {

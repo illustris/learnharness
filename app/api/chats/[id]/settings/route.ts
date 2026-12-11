@@ -1,11 +1,4 @@
-import {
-	clampChatLevel,
-	effectiveSettings,
-	getChat,
-	parseSettingsBody,
-	stores,
-	validateChatSettings,
-} from "@/src/server";
+import { clampChatLevel, effectiveSettings, getChat, modelSelectionRefusal, parseSettingsBody, stores, validateChatSettings, withUser } from "@/src/server";
 import type { ChatSettings } from "@/src/core";
 
 /**
@@ -24,8 +17,12 @@ import type { ChatSettings } from "@/src/core";
  * The body parsing itself is shared with the draft route
  * (src/server/settings-body.ts, default-settings wave 2026-09-18).
  */
-export async function PUT(req: Request, { params }: { params: Promise<{ id: string }> }) {
+async function PUT_handler(req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
+	// Hosted mode: the operator may reserve model selection for themselves
+	// (allowUserModels: false) — per-session picks included. Refused first.
+	const refused = modelSelectionRefusal();
+	if (refused) return refused;
 	if (!getChat(id)) return Response.json({ error: "Not found" }, { status: 404 });
 
 	const body = await req.json().catch(() => null);
@@ -46,3 +43,7 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
 	stores.chatStore.saveSettings(id, settings);
 	return Response.json({ settings });
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const PUT = withUser(PUT_handler);

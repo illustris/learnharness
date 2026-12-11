@@ -7,7 +7,7 @@
  * over phoning providers).
  *
  * The store itself is the long-standing flat {VAR: value} auth.json map
- * (see config.AUTH_FILE): keys are identified BY their environment-variable
+ * (see config.authFile()): keys are identified BY their environment-variable
  * name — the same name consumers read today (OPENROUTER_API_KEY, …), so the
  * catalog id IS the file key and the env var, one name everywhere.
  *

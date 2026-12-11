@@ -24,14 +24,26 @@
  * The closure shape (teardown assigned in start, called in cancel) is the
  * ui-stream subscribe() pattern.
  */
-import { subscribe, type ServerEvent } from "../core/events.ts";
+import { currentUser, runAs } from "../core/user-context.ts";
+import { subscribe } from "../core/event-bus.ts";
+import type { ServerEvent } from "../core/events.ts";
+import { scopedInterval } from "./user-scope.ts";
 
-/** One window's subscription as an SSE Response. */
+/** One window's subscription as an SSE Response.
+ *
+ *  The stream OUTLIVES its request: `start` and the heartbeat run whenever
+ *  the runtime pulls, outside the request's scope. The requesting user is
+ *  captured HERE (inside the scope withUser entered) and re-entered for the
+ *  whole stream body — so subscribe() tags the listener with the right owner
+ *  (B6: an untagged listener receives nothing in hosted mode) and the
+ *  heartbeat stays that user's. */
 export function eventsResponse(): Response {
+	const user = currentUser();
+	const inScope = <T>(fn: () => T): T => (user ? runAs(user, fn) : fn());
 	const encoder = new TextEncoder();
 	let teardown: (() => void) | undefined;
 	const stream = new ReadableStream<Uint8Array>({
-		start(controller) {
+		start: (controller) => inScope(() => {
 			let closed = false;
 			let heartbeat: ReturnType<typeof setInterval> | undefined;
 			let unsubscribe: (() => void) | undefined;
@@ -61,10 +73,12 @@ export function eventsResponse(): Response {
 				const { type, ...payload } = event;
 				frame(`event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`);
 			});
-			heartbeat = setInterval(() => frame(": ping\n\n"), 25_000);
+			// The heartbeat fires with no request scope of its own: keep it in
+			// the owning user's (scopedInterval) so nothing it touches drifts.
+			heartbeat = scopedInterval(() => frame(": ping\n\n"), 25_000);
 
 			teardown = stop;
-		},
+		}),
 		cancel() {
 			// The view went away: drop the listener + timer. The bus keeps
 			// serving every other window untouched.

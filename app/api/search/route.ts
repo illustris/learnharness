@@ -9,10 +9,14 @@
  * pinned-engine-key-missing case).
  */
 
-import { searchStatus } from "@/src/server";
+import { searchStatus, withUser } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+async function GET_handler() {
 	return Response.json(searchStatus());
 }
+
+// Hosted mode: each handler runs inside the request's user scope (withUser
+// reads the identity the proxy verified). Inert outside hosted mode.
+export const GET = withUser(GET_handler);

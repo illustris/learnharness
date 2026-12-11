@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
+import { hostedMode } from "./hosted-config.ts";
 
 /** Browser-only mode: `next dev` / `next start` without the desktop shell's
  * per-launch secret. */
@@ -54,26 +55,46 @@ export function browserHostAllowed(host: string | null, env: Record<string, stri
 	return allowed.includes(hostname);
 }
 
-/** Shared by Proxy and the streamed document route that deliberately bypasses
- * Proxy's truncated body clone. Check before any route-specific work. */
-export function apiRequestRefusal(request: Request, env: Record<string, string | undefined> = process.env): string | undefined {
-	if (browserOnlyMode(env)) return browserAPIRefusal(request, env);
-	if (!desktopAPIAuthorized(request.headers, env)) return "Desktop API access requires the trusted LearnHarness window.";
-}
-
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
-/** Browser-only API gate: a Host check against DNS rebinding and a
- * cross-site check on writes. Writes without Origin or Sec-Fetch-Site come
- * from non-browser clients and are allowed. Returns the refusal, if any. */
-export function browserAPIRefusal(request: Request, env: Record<string, string | undefined> = process.env): string | undefined {
-	if (!browserHostAllowed(request.headers.get("host") ?? new URL(request.url).host, env)) {
-		return "This host name is not allowed. Use localhost or an IP address, or add the name to LH_ALLOWED_HOSTS.";
-	}
+/** The cross-site write check shared by BOTH gates: the session cookie and
+ *  the browser-only trust model are both ambient, so a write from another
+ *  site must be refused. Writes without Origin or Sec-Fetch-Site come from
+ *  non-browser clients and are allowed. Returns the refusal, if any. */
+function crossSiteWriteRefusal(request: Request): string | undefined {
 	if (READ_METHODS.has(request.method.toUpperCase())) return;
 	const site = request.headers.get("sec-fetch-site");
 	const origin = request.headers.get("origin");
 	if ((site !== null && site !== "same-origin") || (origin !== null && origin !== subscriptionRequestOrigin(request))) {
 		return "Cross-site requests to the LearnHarness API are not allowed.";
 	}
+}
+
+/** Hosted mode's API policy for the routes the proxy does not cover: the
+ *  same-origin check on writes only. Identity replaces the Host allowlist
+ *  (that was DNS-rebinding defense for an auth-less local server) and is
+ *  verified asynchronously by the proxy (or hostedDocumentRefusal for the
+ *  one route outside it). */
+export function hostedApiRefusal(request: Request): string | undefined {
+	return crossSiteWriteRefusal(request);
+}
+
+/** Shared by Proxy and the streamed document route that deliberately bypasses
+ * Proxy's truncated body clone. Check before any route-specific work. In
+ * hosted mode only the same-origin check applies here; identity is verified
+ * asynchronously by the proxy, or by hostedDocumentRefusal for the one route
+ * outside it. */
+export function apiRequestRefusal(request: Request, env: Record<string, string | undefined> = process.env): string | undefined {
+	if (hostedMode(env)) return hostedApiRefusal(request);
+	if (browserOnlyMode(env)) return browserAPIRefusal(request, env);
+	if (!desktopAPIAuthorized(request.headers, env)) return "Desktop API access requires the trusted LearnHarness window.";
+}
+
+/** Browser-only API gate: a Host check against DNS rebinding, then the
+ *  cross-site check on writes. Returns the refusal, if any. */
+export function browserAPIRefusal(request: Request, env: Record<string, string | undefined> = process.env): string | undefined {
+	if (!browserHostAllowed(request.headers.get("host") ?? new URL(request.url).host, env)) {
+		return "This host name is not allowed. Use localhost or an IP address, or add the name to LH_ALLOWED_HOSTS.";
+	}
+	return crossSiteWriteRefusal(request);
 }

@@ -27,7 +27,7 @@ import {
 	type ImageContent,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { PATHS } from "../config.ts";
+import {PATHS, userPaths } from "../config.ts";
 import { learnerImageFromBytes } from "../src/agent/tools/learner-image.ts";
 import { checkPdfPage, cropFraction, loadPdfFigureSource, type PdfFigureImage, type PdfFigureSource } from "../src/agent/tools/pdf-figure.ts";
 import { jobTools } from "../src/agent/tools/jobs.ts";
@@ -49,7 +49,7 @@ const createdJobs: string[] = [];
 
 after(() => {
 	fs.rmSync(scratch, { recursive: true, force: true });
-	for (const id of createdChats) fs.rmSync(path.join(PATHS.chats, `${id}.json`), { force: true });
+	for (const id of createdChats) fs.rmSync(path.join(userPaths().chats, `${id}.json`), { force: true });
 	for (const id of createdJobs) fs.rmSync(path.join(JOBS_DIR, `${id}.json`), { force: true });
 	headlessOverride.current = undefined;
 	visualModelOverride.current = undefined;

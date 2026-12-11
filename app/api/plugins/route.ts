@@ -1,7 +1,7 @@
-import { pluginTransport } from "@/src/server";
+import { pluginTransport, withUser } from "@/src/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export function GET() { return pluginTransport.list(); }
-export function POST(request: Request) { return pluginTransport.refresh(request); }
-export function PUT(request: Request) { return pluginTransport.setCommunityEnabled(request); }
+export const GET = withUser(() => pluginTransport.list());
+export const POST = withUser((request: Request) => pluginTransport.refresh(request));
+export const PUT = withUser((request: Request) => pluginTransport.setCommunityEnabled(request));

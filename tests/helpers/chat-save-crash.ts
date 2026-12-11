@@ -4,7 +4,7 @@
 import fs from "node:fs";
 const [mode, id = ""] = process.argv.slice(2);
 const { chatStore } = await import("../../src/store/chats.ts");
-const { PATHS } = await import("../../config.ts");
+const {PATHS, userPaths } = await import("../../config.ts");
 if (mode === "create") {
 	const chat = chatStore.createChat("Crash fixture");
 	chatStore.saveMessages(chat.id, [{ role: "user", content: "first", timestamp: 1 }] as never);
@@ -20,6 +20,6 @@ if (mode === "create") {
 	console.log(JSON.stringify({
 		chat: chatStore.getChat(id),
 		listed: chatStore.listChats().map((c) => c.id),
-		files: fs.readdirSync(PATHS.chats),
+		files: fs.readdirSync(userPaths().chats),
 	}));
 }

@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { PATHS } from "../config.ts";
+import {PATHS, userPaths } from "../config.ts";
 import {
 	providerEventNote,
 	providerEventObserver,
@@ -23,7 +23,7 @@ import {
 } from "../src/agent/provider-events.ts";
 
 const ENV = "LH_PROVIDER_EVENTS";
-const REAL_DIR = path.join(PATHS.debug, "provider-events");
+const REAL_DIR = path.join(userPaths().debug, "provider-events");
 const REAL_CAP = 20 * 1024 * 1024;
 
 function tmpDir(): string {

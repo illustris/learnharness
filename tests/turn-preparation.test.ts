@@ -4,7 +4,8 @@ import { claimPreparingTurn } from "../src/server/turn-preparation.ts";
 import { beginTurn, endTurn, isTurnRunning } from "../src/server/turn-liveness.ts";
 import { abortTurn, registerTurn, rememberTurnFailure, runningTurn, settledTurnResponse, unregisterTurn } from "../src/server/turn-runs.ts";
 import type { PiTurnHandle } from "../src/server/pi/ui-stream.ts";
-import { subscribe } from "../src/core/events.ts";
+import { subscribe  } from "../src/core/event-bus.ts";
+
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const terminal = 'data: {"type":"turn-settled"}\n\ndata: [DONE]\n\n';

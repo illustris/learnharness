@@ -33,7 +33,7 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PATHS } from "../config.ts";
+import {PATHS, userPaths } from "../config.ts";
 import { checkLearnerImage, loadLearnerImage } from "../src/agent/tools/learner-image.ts";
 import { createShowImageTool } from "../src/agent/tools/show-image.ts";
 import { embedLearnerImage } from "../src/core/learner-image-svg.ts";
@@ -64,7 +64,7 @@ const showImageTool = createShowImageTool({ chatId: "test", chatStore: { saveIma
 
 after(() => {
 	fs.rmSync(scratch, { recursive: true, force: true });
-	for (const id of createdChats) fs.rmSync(path.join(PATHS.chats, `${id}.json`), { force: true });
+	for (const id of createdChats) fs.rmSync(path.join(userPaths().chats, `${id}.json`), { force: true });
 	for (const id of createdJobs) fs.rmSync(path.join(JOBS_DIR, `${id}.json`), { force: true });
 	headlessOverride.current = undefined;
 	visualModelOverride.current = undefined;

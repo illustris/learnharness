@@ -45,7 +45,8 @@ import {
 	type LhMessage,
 	type LhMarkerMessage,
 } from "../core/index.ts";
-import { emit } from "../core/events.ts";
+import { emit } from "../core/event-bus.ts";
+import { scopedId } from "../core/user-context.ts";
 import type { ChatStore } from "../core/ports.ts";
 import type { PiEngine } from "../agent/models.ts";
 import { runSubagent } from "../agent/subagents/pi-run.ts";
@@ -138,13 +139,15 @@ function state(): CompactionState {
 /** Is a compaction running for this chat? (The client status event's
  *  server-side twin — tests and the SSE emitter read it.) */
 export function compactionInFlight(chatId: string): boolean {
-	return state().inFlight.has(chatId);
+	const key = scopedId(chatId);
+	return state().inFlight.has(key);
 }
 
 /** Await any in-flight compaction for the chat — the structural gate
  *  every model interaction for the chat passes through. */
 export async function awaitCompaction(chatId: string): Promise<void> {
-	const running = state().inFlight.get(chatId);
+	const key = scopedId(chatId);
+	const running = state().inFlight.get(key);
 	if (running) await running;
 }
 
@@ -307,6 +310,9 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
  * under concurrency through the registry mutex.
  */
 export async function ensureCompacted(deps: CompactionDeps, chatId: string): Promise<void> {
+	// Resolved before the first await: the cleanup closure below must use the
+	// same key even once the request scope is gone.
+	const key = scopedId(chatId);
 	// Skipped under tests, the extraction-trigger precedent: scripted
 	// chats are fixtures — the service itself is tested directly with an
 	// injected summarizer.
@@ -315,7 +321,7 @@ export async function ensureCompacted(deps: CompactionDeps, chatId: string): Pro
 	// Another fresh preflight may have started a summary after our initial
 	// structural check. Join it BEFORE any eligibility/threshold early exit:
 	// those checks govern new runs, never permission to bypass a live one.
-	const concurrent = state().inFlight.get(chatId);
+	const concurrent = state().inFlight.get(key);
 	if (concurrent) {
 		await concurrent;
 		return;
@@ -327,17 +333,17 @@ export async function ensureCompacted(deps: CompactionDeps, chatId: string): Pro
 	if (!record) return;
 	const model = deps.includeReasoning ? deps.engine.model : undefined;
 	if (projectedContextTokens(deps.projectMessages?.(record) ?? record.messages, deps.systemPromptTokens, model) <= deps.thresholdTokens) return;
-	const admitted = state().inFlight.get(chatId);
+	const admitted = state().inFlight.get(key);
 	if (admitted) {
 		await admitted;
 		return;
 	}
 	const run = compact(deps, chatId);
-	state().inFlight.set(chatId, run);
+	state().inFlight.set(key, run);
 	try {
 		await run;
 	} finally {
-		if (state().inFlight.get(chatId) === run) state().inFlight.delete(chatId);
+		if (state().inFlight.get(key) === run) state().inFlight.delete(key);
 	}
 }
 
@@ -350,15 +356,16 @@ export async function ensureCompacted(deps: CompactionDeps, chatId: string): Pro
  * whatever this leaves running.
  */
 export function kickCompaction(buildDeps: () => CompactionDeps | null, chatId: string): void {
-	if (state().inFlight.has(chatId)) return;
+	const key = scopedId(chatId);
+	if (state().inFlight.has(key)) return;
 	const deps = buildDeps();
 	if (!deps || deps.engine.model.provider === ANTIGRAVITY_PROVIDER || deps.canStart?.() === false) return;
 	const record = deps.chatStore.getChat(chatId);
 	if (!record) return;
 	if (projectedContextTokens(record.messages, deps.systemPromptTokens, deps.includeReasoning ? deps.engine.model : undefined) <= deps.thresholdTokens) return;
 	const run = compact(deps, chatId);
-	state().inFlight.set(chatId, run);
+	state().inFlight.set(key, run);
 	void run.finally(() => {
-		if (state().inFlight.get(chatId) === run) state().inFlight.delete(chatId);
+		if (state().inFlight.get(key) === run) state().inFlight.delete(key);
 	});
 }

@@ -75,9 +75,10 @@ import { createJobRunner, pdfModelOverride, researchModelOverride } from "../src
 import { providerKeyMissing, type ModelSlotName } from "../src/core/settings.ts";
 import type { PiEngine } from "../src/agent/models.ts";
 import type { SearchProvider } from "../src/core/search.ts";
-import { PATHS } from "../config.ts";
+import {PATHS, userPaths } from "../config.ts";
 import { projectView as projectNative } from "../src/core/view.ts";
-import { subscribe } from "../src/core/events.ts";
+import { subscribe  } from "../src/core/event-bus.ts";
+
 import type { LhMessage } from "../src/core/native-messages.ts";
 import type { SteerInput, TurnInput } from "../src/core/input-events.ts";
 
@@ -161,7 +162,7 @@ afterEach(() => {
 after(() => {
 	for (const id of createdChats) {
 		try {
-			fs.unlinkSync(path.join(PATHS.chats, `${id}.json`));
+			fs.unlinkSync(path.join(userPaths().chats, `${id}.json`));
 		} catch {
 			/* already gone */
 		}

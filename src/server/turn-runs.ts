@@ -30,6 +30,7 @@
  */
 
 import type { PiTurnHandle } from "./pi/ui-stream.ts";
+import { scopedId } from "../core/user-context.ts";
 
 export interface NativeSettlementFailure {
 	messageId: string;
@@ -57,71 +58,83 @@ function failures(): NonNullable<LhTurnRunsGlobal["__lhTurnFailures"]> {
 }
 
 export function rememberTurnFailure(chatId: string, errorText: string, native?: readonly NativeSettlementFailure[]): void {
+	const key = scopedId(chatId);
 	const entries = failures();
-	entries.set(chatId, { ...entries.get(chatId), errorText, native });
+	entries.set(key, { ...entries.get(key), errorText, native });
 }
 
 /** A local lesson replay refusal already has its own streamed/saved error.
  * Park idle wakes without projecting a second error to the learner. */
 export function requireForegroundTurn(chatId: string): void {
+	const key = scopedId(chatId);
 	const entries = failures();
-	entries.set(chatId, { ...entries.get(chatId), foregroundRequired: true });
+	entries.set(key, { ...entries.get(key), foregroundRequired: true });
 }
 
 export function turnRequiresForeground(chatId: string): boolean {
-	return failures().get(chatId)?.foregroundRequired === true;
+	return failures().get(scopedId(chatId))?.foregroundRequired === true;
 }
 
 export function turnFailure(chatId: string): string | undefined {
-	return failures().get(chatId)?.errorText;
+	const key = scopedId(chatId);
+	return failures().get(key)?.errorText;
 }
 
 export function nativeTurnFailure(chatId: string): readonly NativeSettlementFailure[] | undefined {
-	return failures().get(chatId)?.native;
+	const key = scopedId(chatId);
+	return failures().get(key)?.native;
 }
 
 export function clearTurnFailure(chatId: string): void {
-	failures().delete(chatId);
+	const key = scopedId(chatId);
+	failures().delete(key);
 }
 
 /** Reserving a turn clears the old notice, but preparation or saving can fail. */
 export function clearTurnFailureNotice(chatId: string): void {
-	if (turnRequiresForeground(chatId)) failures().set(chatId, { foregroundRequired: true });
-	else clearTurnFailure(chatId);
+	const key = scopedId(chatId);
+	const entries = failures();
+	if (entries.get(key)?.foregroundRequired) entries.set(key, { foregroundRequired: true });
+	else entries.delete(key);
 }
 
 export function clearForegroundTurnRequirement(chatId: string): void {
+	const key = scopedId(chatId);
 	const entries = failures();
-	const entry = entries.get(chatId);
+	const entry = entries.get(key);
 	if (!entry?.foregroundRequired) return;
-	if (entry.errorText === undefined && entry.native === undefined) entries.delete(chatId);
+	if (entry.errorText === undefined && entry.native === undefined) entries.delete(key);
 	else delete entry.foregroundRequired;
 }
 
 /** Register the chat's running turn (chat-handler, right after the turn
  *  starts). One per chat by construction — the 409 guard. */
 export function registerTurn(chatId: string, handle: PiTurnHandle): void {
-	runs().set(chatId, handle);
+	const key = scopedId(chatId);
+	runs().set(key, handle);
 }
 
 /** Unregister at settle — LAST (after endTurn). Preparation passes its
  * stable outer handle as a fence; ordinary callers retain the default. */
 export function unregisterTurn(chatId: string, ownerHandle?: PiTurnHandle): void {
-	if (ownerHandle && runs().get(chatId) !== ownerHandle) return;
-	runs().delete(chatId);
+	const key = scopedId(chatId);
+	if (ownerHandle && runs().get(key) !== ownerHandle) return;
+	runs().delete(key);
 }
 
 /** The live turn handle for a chat, or undefined — the subscribe endpoint's
  *  and the abort channel's resolution point. */
 export function runningTurn(chatId: string): PiTurnHandle | undefined {
-	return runs().get(chatId);
+	const key = scopedId(chatId);
+	return runs().get(key);
 }
 
 /** The remote kill: any client (original sender, reattached viewer, future
  *  surfaces) may stop a running turn. not_running mirrors abortJob's
  *  honest 409 — there was nothing to abort, the caller refetches. */
 export function abortTurn(chatId: string): { ok: true } | { ok: false; reason: "not_running" } {
-	const handle = runs().get(chatId);
+	const key = scopedId(chatId);
+	const handle = runs().get(key);
 	if (!handle) return { ok: false, reason: "not_running" };
 	handle.abort();
 	return { ok: true };

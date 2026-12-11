@@ -1,6 +1,8 @@
-import { antigravityInstallationResponse } from "@/src/server";
+import { antigravityInstallationResponse, withUser } from "@/src/server";
 
 /** Installation/version only; never reads auth status or makes a model request. */
-export async function GET(request: Request) {
+async function GET_handler(request: Request) {
 	return antigravityInstallationResponse(request);
 }
+
+export const GET = withUser(GET_handler);

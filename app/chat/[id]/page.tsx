@@ -1,12 +1,13 @@
 import { notFound } from "next/navigation";
 import { ChatFromSeed } from "@/components/chat";
 import { serializeSessionSeed } from "@/components/session-seed";
-import { slotsConfigured } from "@/src/core";
-import { compactionInFlight, firstComposerModel, getChat, isTurnRunning, projectNativePoseMessages, readDispatchJobStatuses, readSettingsRecord, turnFailure } from "@/src/server";
+import { compactionInFlight, effectiveSlotsConfigured, firstComposerModel, getChat, isTurnRunning, projectNativePoseMessages, readDispatchJobStatuses, readSettingsRecord, turnFailure, withUserPage } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
-export default async function ChatPage({
+// Every read below is user data (the chat record, the settings record, and
+// the turn/compaction registries, which are keyed per user) — hence the scope.
+export default withUserPage(async function ChatPage({
 	params,
 	searchParams,
 }: {
@@ -16,9 +17,6 @@ export default async function ChatPage({
 	const [{ id }, { prompt }] = await Promise.all([params, searchParams]);
 	const chat = getChat(id);
 	if (!chat) notFound();
-	// The persistent setup CTA's seed (BYOK, owner 2026-09-22): slotsConfigured
-	// over the settings record, server-read — the same gate home/new read. The
-	// server's 503 stays the truth; this only decides whether the pill rides.
 	const record = readSettingsRecord();
 	const inFlight = isTurnRunning(chat.id);
 	const seedJson = serializeSessionSeed({
@@ -35,7 +33,7 @@ export default async function ChatPage({
 			kind={chat.kind ?? "teach"}
 			seedJson={seedJson}
 			initialError={turnFailure(chat.id)}
-			initialConfigured={slotsConfigured(record?.models)}
+			initialConfigured={effectiveSlotsConfigured()}
 			initialPrompt={prompt}
 			// A teacher turn that outlived its client: the remounted view must
 			// attach (busy shimmer + poll), never resurrect the stale record.
@@ -43,4 +41,4 @@ export default async function ChatPage({
 			initiallyCompacting={compactionInFlight(chat.id)}
 		/>
 	);
-}
+});

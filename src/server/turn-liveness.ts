@@ -21,7 +21,8 @@
  * second writer. Handoff restores the teacher TTL with a fresh timestamp.
  */
 
-import { emit } from "../core/events.ts";
+import { emit } from "../core/event-bus.ts";
+import { scopedId } from "../core/user-context.ts";
 import { clearTurnFailureNotice } from "./turn-runs.ts";
 
 interface TurnOwner {
@@ -57,11 +58,12 @@ const MAX_TURN_MS = 30 * 60_000;
  * the existing TTL behavior and need not pass an owner.
  */
 export function beginTurn(chatId: string, preparationOwner?: object): boolean {
+	const key = scopedId(chatId);
 	if (isTurnRunning(chatId)) return false;
 	clearTurnFailureNotice(chatId);
-	if (preparationOwner) owners().set(chatId, { token: preparationOwner, preparing: true });
-	else owners().delete(chatId);
-	inFlight.set(chatId, Date.now());
+	if (preparationOwner) owners().set(key, { token: preparationOwner, preparing: true });
+	else owners().delete(key);
+	inFlight.set(key, Date.now());
 	emit("turn-started", { chatId });
 	return true;
 }
@@ -76,22 +78,25 @@ export function beginTurn(chatId: string, preparationOwner?: object): boolean {
  * unconditional end API for ordinary turns.
  */
 export function endTurn(chatId: string, owner?: object): void {
-	if (owner && owners().get(chatId)?.token !== owner) return;
-	owners().delete(chatId);
-	if (inFlight.delete(chatId)) emit("turn-settled", { chatId });
+	const key = scopedId(chatId);
+	if (owner && owners().get(key)?.token !== owner) return;
+	owners().delete(key);
+	if (inFlight.delete(key)) emit("turn-settled", { chatId });
 }
 
 /** Private ownership fence for preparation and its handed-off teacher. */
 export function isTurnOwner(chatId: string, owner: object): boolean {
-	return isTurnRunning(chatId) && owners().get(chatId)?.token === owner;
+	const key = scopedId(chatId);
+	return isTurnRunning(chatId) && owners().get(key)?.token === owner;
 }
 
 /** Transfer the pinned preparation to the ordinary teacher TTL, without
  * ending/restarting the turn or emitting another lifecycle event. */
 export function handoffTurn(chatId: string, owner: object): boolean {
+	const key = scopedId(chatId);
 	if (!isTurnOwner(chatId, owner)) return false;
-	owners().get(chatId)!.preparing = false;
-	inFlight.set(chatId, Date.now());
+	owners().get(key)!.preparing = false;
+	inFlight.set(key, Date.now());
 	return true;
 }
 
@@ -101,11 +106,12 @@ export function handoffTurn(chatId: string, owner: object): boolean {
  * from a read, and emitting from a read is a side-effect smell. Silence
  * here is a choice, not an oversight. */
 export function isTurnRunning(chatId: string): boolean {
-	const since = inFlight.get(chatId);
+	const key = scopedId(chatId);
+	const since = inFlight.get(key);
 	if (since === undefined) return false;
-	if (!owners().get(chatId)?.preparing && Date.now() - since > MAX_TURN_MS) {
-		inFlight.delete(chatId);
-		owners().delete(chatId);
+	if (!owners().get(key)?.preparing && Date.now() - since > MAX_TURN_MS) {
+		inFlight.delete(key);
+		owners().delete(key);
 		return false;
 	}
 	return true;

@@ -12,6 +12,7 @@ import { titleFromPrompt } from "../core/contracts.ts";
 import { graphRevision } from "./graph.ts";
 import { stores } from "./stores.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
+import { scopedTimeout } from "./user-scope.ts";
 import { clearTurnFailure } from "./turn-runs.ts";
 import { discardChatDeliveries } from "./jobs.ts";
 import { sideChats } from "./side-chat.ts";
@@ -41,6 +42,15 @@ export type { ChatDeleteMode, ChatDeletionStats } from "../core/graph-deletion.t
  *  must never wedge deletion). */
 const WIND_DOWN_TIMEOUT_MS = 10_000;
 const WIND_DOWN_POLL_MS = 50;
+
+/** One wind-down poll interval, resolved INSIDE the caller's user scope
+ *  (scopedTimeout): a bare timer fires with no scope, and the continuation
+ *  is the session deletion itself. */
+function windDownPoll(): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	scopedTimeout(resolve, WIND_DOWN_POLL_MS);
+	return promise;
+}
 
 /** What deleteChatSession did — the route maps it straight to HTTP. */
 export type ChatDeleteOutcome =
@@ -123,7 +133,7 @@ export async function deleteChatSession(chatId: string, mode: ChatDeleteMode): P
 					error: "The session's extraction is still winding down — try again in a moment",
 				};
 			}
-			await new Promise((resolve) => setTimeout(resolve, WIND_DOWN_POLL_MS));
+			await windDownPoll();
 		}
 	}
 
@@ -154,7 +164,7 @@ export async function settleChatsForDeletion(chatIds: readonly string[]):
 		if (Date.now() > deadline) {
 			return { chatId, failure: { ok: false, status: 503, code: "extraction_winding_down", error: "The session's extraction is still winding down — try again in a moment" } };
 		}
-		await new Promise((resolve) => setTimeout(resolve, WIND_DOWN_POLL_MS));
+		await windDownPoll();
 	}
 	return null;
 }

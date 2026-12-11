@@ -10,8 +10,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
-import { PATHS } from "../../config.ts";
-import { emit } from "../core/events.ts";
+import { userPaths } from "../../config.ts";
+import { emit } from "../core/event-bus.ts";
 import type { ChatStore, ChatWriteOptions } from "../core/ports.ts";
 import type { ChatRecord, ChatSettings, ChatSummary, ExtractionRunUsage, ImageSnapshot, PlanTree, SideChatThread, TurnUsage } from "../core/contracts.ts";
 import { CURRENT_CHAT_VERSION } from "../core/contracts.ts";
@@ -21,9 +21,9 @@ import { activeProblemOf, danglingQuestionOf } from "../core/native-messages.ts"
 import { phaseAt3Lh } from "../core/phases.ts";
 import { removeLeftoverTemps, writeFileAtomicSync } from "./atomic-write.ts";
 
-function chatFile(id: string): string {
+function chatFile(id: string, directory = userPaths().chats): string {
 	if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error(`Invalid chat id: ${id}`);
-	return path.join(/* turbopackIgnore: true */ PATHS.chats, `${id}.json`);
+	return path.join(/* turbopackIgnore: true */ directory, `${id}.json`);
 }
 
 /** THE SILENCE LAW (push S6, 2026-10-02): chats-changed announces ONLY
@@ -47,7 +47,7 @@ function createChat(title: string, kind?: "practice"): ChatRecord {
 		// reads as teach — pre-practice records never migrate).
 		...(kind === "practice" ? { kind: "practice" as const } : {}),
 	};
-	fs.mkdirSync(PATHS.chats, { recursive: true });
+	fs.mkdirSync(userPaths().chats, { recursive: true });
 	writeChat(record);
 	emit("chats-changed", {});
 	return { ...record, version: CURRENT_CHAT_VERSION }; // the in-memory twin of what landed on disk
@@ -114,7 +114,17 @@ function getChat(id: string): StoredChatRecord | null {
 /** Read canonical saved records for session evidence, without the list view's
  * mkdir, UI folds, or second read. Null is a coverage gap, not an empty chat.
  * Do not follow links to other files or read anything named in a record. */
-export async function* readSavedChatsForEvidence(
+export function readSavedChatsForEvidence(
+	maxFileBytes: number,
+	signal: AbortSignal,
+	options?: { sessionId?: string; ordered?: boolean },
+): AsyncGenerator<ChatRecord | null> {
+	// Capture the caller's directory now, not in the scope of a later next().
+	return savedChatEvidence(userPaths().chats, maxFileBytes, signal, options);
+}
+
+async function* savedChatEvidence(
+	chats: string,
 	maxFileBytes: number,
 	signal: AbortSignal,
 	options?: { sessionId?: string; ordered?: boolean },
@@ -122,9 +132,9 @@ export async function* readSavedChatsForEvidence(
 	signal.throwIfAborted();
 	let directory: fs.Dir;
 	try {
-		const info = await fs.promises.lstat(/* turbopackIgnore: true */ PATHS.chats);
+		const info = await fs.promises.lstat(/* turbopackIgnore: true */ chats);
 		if (!info.isDirectory()) throw new Error("Saved sessions path is not a directory");
-		directory = await fs.promises.opendir(/* turbopackIgnore: true */ PATHS.chats);
+		directory = await fs.promises.opendir(/* turbopackIgnore: true */ chats);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw error;
@@ -144,13 +154,13 @@ export async function* readSavedChatsForEvidence(
 		: candidates();
 	for await (const { id, isFile } of entries) {
 		signal.throwIfAborted();
-		yield isFile && /^[A-Za-z0-9_-]+$/.test(id) ? await readEvidenceFile(id, maxFileBytes, signal) : null;
+		yield isFile && /^[A-Za-z0-9_-]+$/.test(id) ? await readEvidenceFile(chats, id, maxFileBytes, signal) : null;
 	}
 }
 
-async function readEvidenceFile(id: string, maxFileBytes: number, signal: AbortSignal): Promise<ChatRecord | null> {
+async function readEvidenceFile(chats: string, id: string, maxFileBytes: number, signal: AbortSignal): Promise<ChatRecord | null> {
 	try {
-		const file = await fs.promises.open(/* turbopackIgnore: true */ chatFile(id), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+		const file = await fs.promises.open(/* turbopackIgnore: true */ chatFile(id, chats), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
 		try {
 			const stat = await file.stat();
 			if (!stat.isFile() || stat.size > maxFileBytes) return null;
@@ -182,9 +192,9 @@ async function readEvidenceFile(id: string, maxFileBytes: number, signal: AbortS
 
 function listChats(projectMessages?: (record: StoredChatRecord) => readonly LhMessage[]): ChatSummary[] {
 	try {
-		fs.mkdirSync(PATHS.chats, { recursive: true });
+		fs.mkdirSync(userPaths().chats, { recursive: true });
 		return fs
-			.readdirSync(/* turbopackIgnore: true */ PATHS.chats)
+			.readdirSync(/* turbopackIgnore: true */ userPaths().chats)
 			.filter((f) => f.endsWith(".json"))
 			.map((f) => {
 				const id = f.slice(0, -5);

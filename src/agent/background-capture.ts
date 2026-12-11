@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { NATIVE_SUBSCRIPTIONS } from "../core/contracts/subscriptions.ts";
 import path from "node:path";
-import { PATHS, type ModelRole } from "../../config.ts";
+import { userPaths, userDirSeam, type ModelRole } from "../../config.ts";
 import type { Api, AssistantMessage, Model, SimpleStreamOptions, StreamFunction, ToolResultMessage } from "@earendil-works/pi-ai";
 
 type CaptureModel = Pick<Model<Api>, "provider" | "id" | "api">;
@@ -38,7 +38,7 @@ interface CaptureRecord {
 }
 
 /** Test seam; production always follows the configured app data root. */
-export const backgroundCaptureDir = { current: path.join(/* turbopackIgnore: true */ PATHS.debug, "background-captures") };
+export const backgroundCaptureDir = userDirSeam(() => path.join(/* turbopackIgnore: true */ userPaths().debug, "background-captures"));
 
 export function backgroundCaptureEnabled(role: ModelRole): boolean {
 	const selected = process.env.LH_BACKGROUND_CAPTURE?.split(",").map((value) => value.trim());

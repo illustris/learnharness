@@ -13,7 +13,8 @@ after(() => fs.rmSync(root, { recursive: true, force: true }));
 const { GET, POST } = await import("../app/api/graph/sources/route.ts");
 const { stores } = await import("../src/server/stores.ts");
 const { sourceDirectory } = await import("../src/server/source-organization.ts");
-const { SOURCE_ORGANIZATION_FILE } = await import("../config.ts");
+const { sourceOrganizationFile } = await import("../config.ts");
+const SOURCE_ORGANIZATION_FILE = sourceOrganizationFile();
 const change = (action: unknown) => POST(new Request("http://localhost/api/graph/sources", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(action) }));
 const sourceId = (filePath: string) => `src_${createHash("sha256").update(filePath).digest("hex").slice(0, 12)}`;
 

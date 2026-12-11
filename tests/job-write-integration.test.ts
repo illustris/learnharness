@@ -8,7 +8,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "lh-job-write-integration-"))
 process.env.LH_DATA_DIR = path.join(root, "data");
 process.env.LH_AUTH_FILE = path.join(root, "auth.json");
 const { jobStore } = await import("../src/store/jobs.ts");
-const { subscribe } = await import("../src/core/events.ts");
+const { subscribe } = await import("../src/core/event-bus.ts");
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 const plugin = { pluginId: "example", toolName: "task", workerId: "worker", requestId: "request" };

@@ -27,7 +27,8 @@ import type {
 } from "../../core/contracts.ts";
 import { getGraph, mergeFindings, type DerivedGraph, type EmissionStats, type GraphDeps } from "../../core/graph.ts";
 import type { GraphStore } from "../../core/ports.ts";
-import { emit } from "../../core/events.ts";
+import { emit } from "../../core/event-bus.ts";
+import { scopedId, scopedUserTag } from "../../core/user-context.ts";
 import { settleGraphLayout } from "../../core/layout-settle.ts";
 import { batchRuns, coverageOf, messageViewLines } from "../../core/coverage.ts";
 import { failedOutputCallIds, type LhMessage } from "../../core/native-messages.ts";
@@ -659,6 +660,10 @@ export interface RunningExtraction {
 	/** True-cancellation handle (the dock's abort button): one controller per
 	 *  run, shared across phases; abort() cancels the in-flight model call. */
 	controller: AbortController;
+	/** The user this run belongs to (hosted multi-user wave). Set once, in
+	 *  setPhase, from the starting scope; never sent on the wire. Undefined
+	 *  outside a scope (desktop / dev): every legacy entry matches every read. */
+	owner?: string;
 }
 
 interface LhExtractionGlobal {
@@ -690,8 +695,9 @@ function extractionErrors(): Map<string, string> {
 
 function setExtractionError(chatId: string, message: string): void {
 	const map = extractionErrors();
-	if (map.has(chatId)) map.delete(chatId);
-	map.set(chatId, message);
+	const key = scopedId(chatId);
+	if (map.has(key)) map.delete(key);
+	map.set(key, message);
 	while (map.size > MAX_EXTRACTION_ERRORS) {
 		const oldest = map.keys().next().value;
 		if (oldest === undefined) break;
@@ -701,20 +707,28 @@ function setExtractionError(chatId: string, message: string): void {
 
 /** Last sanitized extraction failure recorded for a chat, or null when clear. */
 export function extractionError(chatId: string): string | null {
-	return extractionErrors().get(chatId) ?? null;
+	return extractionErrors().get(scopedId(chatId)) ?? null;
 }
 
 /** Clear any recorded extraction failure for a chat. */
 export function clearExtractionError(chatId: string): void {
-	extractionErrors().delete(chatId);
+	extractionErrors().delete(scopedId(chatId));
+}
+
+/** Does a registry entry belong to the current user? Entries with no owner
+ *  (made outside any scope) and reads made outside any scope both match —
+ *  the single-user behavior, unchanged. */
+function ownedByCurrent(run: { owner?: string }): boolean {
+	const mine = scopedUserTag();
+	return mine === undefined || run.owner === undefined || run.owner === mine;
 }
 
 /** True while a chat extraction is starting (inFlight) or registered in the run table. */
 export function isChatExtractionRunning(chatId: string): boolean {
 	const r = runs();
-	if (r.inFlight.has(chatId)) return true;
+	if (r.inFlight.has(scopedId(chatId))) return true;
 	for (const run of r.running.values()) {
-		if (run.kind === "chat" && run.chatId === chatId) return true;
+		if (run.kind === "chat" && run.chatId === chatId && ownedByCurrent(run)) return true;
 	}
 	return false;
 }
@@ -787,23 +801,29 @@ function runs(): NonNullable<LhExtractionGlobal["__lhExtractionRuns"]> {
 	return (g.__lhExtractionRuns ??= { running: new Map(), inFlight: new Set(), lastStartedAt: 0 });
 }
 
-/** In-flight pipeline runs (oldest first) — the /api/graph/status payload. */
+/** In-flight pipeline runs (oldest first) — the /api/graph/status payload.
+ *  Only the calling user's, and never carrying the internal owner tag. */
 export function extractionStatuses(): RunningExtraction[] {
-	return [...runs().running.values()].sort((a, b) => a.startedAt - b.startedAt);
+	return [...runs().running.values()]
+		.filter(ownedByCurrent)
+		.sort((a, b) => a.startedAt - b.startedAt)
+		.map(({ owner: _owner, ...run }) => run);
 }
 
 /** True cancellation of the in-flight run for a chat (the dock's abort
  *  button): the pending model call receives the signal — the provider
  *  cancels the request, spend stops — and the run ends like a failure:
  *  nothing merged, nothing checkpointed, partial usage still persisted.
- *  Returns false when no run is in flight (idempotent no-op). */
+ *  Returns false when no run is in flight (idempotent no-op).
+ *  Only the caller's own runs: another user's run on the same chat id is
+ *  untouchable. */
 export function abortExtraction(chatId: string): boolean {
 	// PER-CHUNK JOBS (owner, 2026-09-28): a source may own several registry
 	// entries (one per chunk/batch) — aborting the source aborts EVERY
 	// job of its fan-out.
 	let found = false;
 	for (const run of runs().running.values()) {
-		if (run.chatId !== chatId) continue;
+		if (run.chatId !== chatId || !ownedByCurrent(run)) continue;
 		run.controller.abort();
 		found = true;
 	}
@@ -1016,6 +1036,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			startedAt: prev?.startedAt ?? R.lastStartedAt,
 			usage: prev?.usage ?? {}, // phase changes never lose usage
 			controller: prev?.controller ?? new AbortController(),
+			owner: prev?.owner ?? scopedUserTag(),
 		});
 		// Every phase transition announces the dock (push S5, 2026-10-02):
 		// notify-after-write — the registry is the feed's truth.
@@ -1034,7 +1055,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 	 *  `chatId` and multi-batch `chatId#i` keys). */
 	function clearChatRunningEntries(chatId: string): void {
 		for (const [key, run] of runningExtractions.entries()) {
-			if (run.kind === "chat" && run.chatId === chatId) {
+			if (run.kind === "chat" && run.chatId === chatId && ownedByCurrent(run)) {
 				runningExtractions.delete(key);
 			}
 		}
@@ -1359,15 +1380,15 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			console.error(`[extraction ${chatId}] pipeline failed (${Math.round(performance.now() - t0)}ms):`, err);
 			throw err;
 		} finally {
-			inFlight.delete(chatId);
+			inFlight.delete(scopedId(chatId));
 			clearChatRunningEntries(chatId);
 			emit("activity-changed", {});
 		}
 	}
 
 	async function startExtraction(chatId: string): Promise<StartChatExtractionResult> {
-		if (inFlight.has(chatId)) return { status: "already_running" };
-		inFlight.add(chatId);
+		if (inFlight.has(scopedId(chatId))) return { status: "already_running" };
+		inFlight.add(scopedId(chatId));
 		const t0 = performance.now();
 		let handedOff = false;
 		let preparing: RunningExtraction | undefined;
@@ -1430,7 +1451,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			throw err;
 		} finally {
 			if (!handedOff) {
-				inFlight.delete(chatId);
+				inFlight.delete(scopedId(chatId));
 				clearChatRunningEntries(chatId);
 				emit("activity-changed", {});
 			}
@@ -1634,8 +1655,8 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 	async function importNotes(input: NotesImportInput, onAdmitted?: () => void): Promise<EmissionStats> {
 		const id = `src_${crypto.createHash("sha256").update(input.filePath).digest("hex").slice(0, 12)}`;
 		// Acquire BEFORE placement and source upsert: overlapping contents must not alter metadata.
-		if (inFlight.has(id)) throw new NotesImportError("busy", { nodes: 0, chains: 0 }, "This file is already being imported. Try again when it finishes.");
-		inFlight.add(id);
+		if (inFlight.has(scopedId(id))) throw new NotesImportError("busy", { nodes: 0, chains: 0 }, "This file is already being imported. Try again when it finishes.");
+		inFlight.add(scopedId(id));
 		try {
 			// Catalog preparation is part of the SAME source exclusion, before
 			// readiness or placement. Advertise its queued row so graph/source
@@ -1667,7 +1688,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			if (err instanceof NotesImportError || err instanceof ModelsNotConfiguredError || err instanceof ProviderKeyMissingError) throw err;
 			throw new NotesImportError("failed", { nodes: 0, chains: 0 }, err instanceof Error ? err.message : String(err), { cause: err });
 		} finally {
-			inFlight.delete(id);
+			inFlight.delete(scopedId(id));
 			finishExtraction(id); // includes unadmitted preparation and empty files
 		}
 	}

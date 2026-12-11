@@ -27,7 +27,7 @@ const { applyParkedDismissal, parkDismissal, takeParkedDismissal } = await impor
 	"../src/server/dismissal-park.ts"
 );
 const { beginTurn, endTurn, isTurnRunning } = await import("../src/server/turn-liveness.ts");
-const { subscribe } = await import("../src/core/events.ts");
+const { subscribe } = await import("../src/core/event-bus.ts");
 const {
 	activeProblemOf,
 	answeredCallIds,

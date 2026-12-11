@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { LEDGER_FILES, POSITIONS_FILE } from "../../config.ts";
+import { ledgerFiles, positionsFile } from "../../config.ts";
 import type { GraphSnapshot } from "../core/contracts.ts";
 import type { GraphCostSummary } from "../core/cost-summary.ts";
 import { graphCostSummary } from "../core/cost-summary.ts";
@@ -57,11 +57,11 @@ export function graphCosts(): GraphCostSummary {
 export function graphRevision(): number {
 	let revision = 0;
 	for (const file of [
-		LEDGER_FILES.nodes,
-		LEDGER_FILES.chains,
-		LEDGER_FILES.sessions,
-		LEDGER_FILES.coverage,
-		POSITIONS_FILE,
+		ledgerFiles().nodes,
+		ledgerFiles().chains,
+		ledgerFiles().sessions,
+		ledgerFiles().coverage,
+		positionsFile(),
 	]) {
 		try {
 			revision = Math.max(revision, fs.statSync(file).mtimeMs);

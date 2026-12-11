@@ -116,40 +116,77 @@ async function fetchLiteLLMModels(context: RefreshModelsContext): Promise<Model<
 	return liteLLMModels(body.data ?? [], baseUrl);
 }
 
-/** The provider, or undefined when LITELLM_BASE_URL is unset. Its catalog
- *  starts empty and fills on refreshLiteLLMModels. */
-export function liteLLMProvider(): Provider | undefined {
-	const baseUrl = liteLLMBaseUrl();
-	if (!baseUrl) return undefined;
+/** Everything an operator-defined LiteLLM endpoint needs. The id becomes the
+ *  pi-ai provider id; the KEY is named, never passed — it is resolved from
+ *  the calling user's auth context (the operator's environment). */
+export interface LiteLLMProviderSpec {
+	id: string;
+	label: string;
+	baseUrl: string;
+	apiKeyEnv: string;
+}
+
+/** Normalize a LiteLLM base URL: a trailing /v1 is optional. */
+export function normalizeLiteLLMBaseUrl(raw: string): string {
+	const base = raw.trim().replace(/\/+$/, "");
+	return base.endsWith("/v1") ? base : `${base}/v1`;
+}
+
+/** Build a LiteLLM (or any /model/info-speaking) provider. Its catalog starts
+ *  empty and fills on refreshLiteLLMModels. */
+export function createLiteLLMProvider(spec: LiteLLMProviderSpec): Provider {
+	const baseUrl = normalizeLiteLLMBaseUrl(spec.baseUrl);
 	return createProvider({
-		id: LITELLM_PROVIDER_ID,
-		name: "LiteLLM",
+		id: spec.id,
+		name: spec.label,
 		baseUrl,
-		auth: { apiKey: envApiKeyAuth("LiteLLM API key", ["LITELLM_API_KEY"]) },
+		auth: { apiKey: envApiKeyAuth(`${spec.label} API key`, [spec.apiKeyEnv]) },
 		models: [],
-		fetchModels: fetchLiteLLMModels,
+		// Models are stamped with THIS endpoint's provider id (pi-ai routes a
+		// request by model.provider), so the fetch is bound to the spec.
+		fetchModels: async (context) => {
+			const models = await fetchLiteLLMModels(context);
+			return models.map((model) => ({ ...model, provider: spec.id }));
+		},
 		api: openAICompletionsApi(),
 	});
 }
 
-let fetchedAt = 0;
-let inflight: Promise<void> | undefined;
+/** The env-configured proxy (LITELLM_BASE_URL), or undefined when unset. */
+export function liteLLMProvider(): Provider | undefined {
+	const baseUrl = liteLLMBaseUrl();
+	if (!baseUrl) return undefined;
+	return createLiteLLMProvider({ id: LITELLM_PROVIDER_ID, label: "LiteLLM", baseUrl, apiKeyEnv: "LITELLM_API_KEY" });
+}
 
-/** Refetch the proxy catalog when it is older than CATALOG_TTL_MS (or
- *  empty). Concurrent callers share one request; a failed fetch keeps the
- *  previous catalog and is retried on the next call. */
-export function refreshLiteLLMModels(models: Models): Promise<void> {
-	if (!models.getProvider(LITELLM_PROVIDER_ID)) return Promise.resolve();
-	if (Date.now() - fetchedAt < CATALOG_TTL_MS && models.getModels(LITELLM_PROVIDER_ID).length > 0) return Promise.resolve();
-	inflight ??= models
-		.refresh({ providers: [LITELLM_PROVIDER_ID] })
+/** Refresh bookkeeping per endpoint (the env proxy AND any operator-defined
+ *  one): last successful fetch, and the shared in-flight promise. */
+interface RefreshState { fetchedAt: number; inflight?: Promise<void> }
+const refreshStates = new Map<string, RefreshState>();
+function refreshState(id: string): RefreshState {
+	let state = refreshStates.get(id);
+	if (!state) refreshStates.set(id, (state = { fetchedAt: 0 }));
+	return state;
+}
+
+/** Refetch a LiteLLM-speaking endpoint's catalog when it is older than
+ *  CATALOG_TTL_MS (or empty). Concurrent callers share one request; a failed
+ *  fetch keeps the previous catalog and is retried on the next call.
+ *  `providerId` defaults to the env-configured proxy, so the existing caller
+ *  is unchanged; an operator endpoint passes its own id. */
+export function refreshLiteLLMModels(models: Models, providerId: string = LITELLM_PROVIDER_ID): Promise<void> {
+	if (!models.getProvider(providerId)) return Promise.resolve();
+	const state = refreshState(providerId);
+	if (Date.now() - state.fetchedAt < CATALOG_TTL_MS && models.getModels(providerId).length > 0) return Promise.resolve();
+	state.inflight ??= models
+		.refresh({ providers: [providerId] })
 		.then((result) => {
-			const error = result.errors.get(LITELLM_PROVIDER_ID);
-			if (error) console.warn(`[litellm] catalog refresh failed: ${error.message}`);
-			else if (models.getModels(LITELLM_PROVIDER_ID).length > 0) fetchedAt = Date.now();
+			const error = result.errors.get(providerId);
+			if (error) console.warn(`[${providerId}] catalog refresh failed: ${error.message}`);
+			else if (models.getModels(providerId).length > 0) state.fetchedAt = Date.now();
 		})
 		.finally(() => {
-			inflight = undefined;
+			state.inflight = undefined;
 		});
-	return inflight;
+	return state.inflight;
 }

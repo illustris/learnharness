@@ -14,7 +14,14 @@ import { after, describe, it } from "node:test";
 const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-delete-leftovers-"));
 process.env.LH_DATA_DIR = TMP_DATA;
 
-const { PATHS, SOURCES_FILE, PROMPTS_OVERRIDE_DIR, LEDGER_FILES } = await import("../config.ts");
+const { PATHS, userPaths } = await import("../config.ts");
+const { ledgerFiles } = await import("../config.ts");
+
+const { sourcesFile, promptsOverrideDir } = await import("../config.ts");
+
+const SOURCES_FILE = sourcesFile();
+
+const PROMPTS_OVERRIDE_DIR = promptsOverrideDir();
 const { chatStore } = await import("../src/store/chats.ts");
 const { jobStore } = await import("../src/store/jobs.ts");
 const { graphStore } = await import("../src/store/graph.ts");
@@ -31,11 +38,11 @@ const leftovers = (dir: string) => fs.readdirSync(dir).filter((f) => f.includes(
 describe("deleting records removes their crash leftovers", () => {
 	it("sessions", () => {
 		const chat = chatStore.createChat("doomed");
-		leaveCrashCopy(path.join(PATHS.chats, `${chat.id}.json`));
+		leaveCrashCopy(path.join(userPaths().chats, `${chat.id}.json`));
 		const keep = chatStore.createChat("kept");
-		leaveCrashCopy(path.join(PATHS.chats, `${keep.id}.json`));
+		leaveCrashCopy(path.join(userPaths().chats, `${keep.id}.json`));
 		assert.equal(chatStore.deleteChat(chat.id), true);
-		assert.deepEqual(leftovers(PATHS.chats), [`${keep.id}.json.tmp-crash`], "only the deleted session's leftover goes");
+		assert.deepEqual(leftovers(userPaths().chats), [`${keep.id}.json.tmp-crash`], "only the deleted session's leftover goes");
 	});
 
 	it("session jobs", () => {
@@ -56,9 +63,9 @@ describe("deleting records removes their crash leftovers", () => {
 
 	it("graph records purged by session or source deletes", () => {
 		graphStore.rewriteLedgers({ coverage: [] });
-		fs.writeFileSync(`${LEDGER_FILES.coverage}.tmp-crash`, "purged row\n");
+		fs.writeFileSync(`${ledgerFiles().coverage}.tmp-crash`, "purged row\n");
 		graphStore.rewriteLedgers({ coverage: [] });
-		assert.deepEqual(leftovers(path.dirname(LEDGER_FILES.coverage)), []);
+		assert.deepEqual(leftovers(path.dirname(ledgerFiles().coverage)), []);
 	});
 
 	it("prompt edits", () => {

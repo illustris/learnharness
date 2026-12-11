@@ -141,7 +141,7 @@ export interface GraphStore {
 	/** Append one cluster-naming run's usage (graph-global money channel) —
 	 *  idempotent per startedAt. */
 
-	/** Upsert one imported-notes source record (config.SOURCES_FILE — a
+	/** Upsert one imported-notes source record (config.sourcesFile() — a
 	 *  JSON map, not a ledger; an upsert keeps the existing usage log). */
 	upsertSource(source: NotesSource): void;
 	/** Every notes source record, by id order-insensitive. */
@@ -152,7 +152,7 @@ export interface GraphStore {
 	 *  startedAt, mirroring ChatRecord.extractions. */
 	appendSourceUsage(id: string, entry: ExtractionRunUsage): void;
 
-	/** The layout ledger (config.POSITIONS_FILE): nodeId → resting {x,y}.
+	/** The layout ledger (config.positionsFile()): nodeId → resting {x,y}.
 	 *  WRITTEN ONLY by the incremental settle after a merge (core/layout.ts
 	 *  settleGraphLayout) — read-only for everything else. */
 	readPositions(): Record<string, Position>;
@@ -236,7 +236,7 @@ export interface SettingsStore {
 // ─── ThemeStore — imported custom themes (theme wave, 2026-11-04) ──────────
 
 /**
- * Custom themes as `<id>.json` files under config.THEMES_DIR, one per
+ * Custom themes as `<id>.json` files under config.themesDir(), one per
  * imported theme (core/themes.ts ThemeFile shape). The store persists
  * what it is given; validation and id choice are the route's concern.
  * Unreadable or invalid files are skipped on list, never thrown.
@@ -257,7 +257,7 @@ export interface ThemeStore {
 /**
  * User text overriding ONE source prompt segment (the shared base or one
  * numeric fragment), stored at the data-dir seam mirroring the source
- * layout (config.PROMPTS_OVERRIDE_DIR). File presence is NOT the override:
+ * layout (config.promptsOverrideDir()). File presence is NOT the override:
  * the settings record's agent.prompts switch is the explicit on/off, so a
  * user can keep a customized file on disk while running the source default.
  * The segment LIST is always derived from source at runtime — see the
@@ -279,7 +279,7 @@ export interface PromptOverrideStore {
 // ─── AuthStore — BYOK provider keys (auth-keys wave, 2026-09-19) ────────────
 
 /**
- * The long-standing flat {VAR: value} auth.json map (config.AUTH_FILE) —
+ * The long-standing flat {VAR: value} auth.json map (config.authFile()) —
  * the same file the Electron app has always hand-edited, now first-class
  * server-managed. Values are opaque strings: shape validation is a
  * server-band concern (core/auth-keys.ts validateKeyShape — the store

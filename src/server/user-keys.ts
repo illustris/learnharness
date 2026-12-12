@@ -29,6 +29,7 @@ import { authStore } from "../store/auth.ts";
  *  policy registers its endpoints' apiKeyEnv names. */
 const operatorEnvNames = new Set<string>();
 export function registerOperatorEnvNames(names: readonly string[]): void {
+	operatorEnvNames.clear();
 	for (const name of names) operatorEnvNames.add(name);
 }
 export function isOperatorEnvName(name: string): boolean {

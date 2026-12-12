@@ -64,7 +64,8 @@ like the single-user data directory: sessions, the knowledge graph, settings,
 plugin data and debug artifacts. A subject becomes a directory name only if it
 is plainly safe (`[A-Za-z0-9_-]{1,128}`); anything else is hashed.
 
-Users keep control of their **models, preferences, provider keys and plugins**.
+Users control their preferences and plugins. Without an operator policy they
+also choose models and supply their own provider keys.
 Any authenticated realm user gets a workspace on first visit.
 
 ### Provider keys never cross users
@@ -106,24 +107,36 @@ user). It is re-read on every use, so an edit applies without a restart.
 	],
 	"slots": { "strong": { "endpoint": "proxy", "id": "claude-sonnet-4", "thinkingLevel": "high" },
 		"cheap": { "endpoint": "local", "id": "qwen3-32b" },
-		"vision": { "endpoint": "local", "id": "qwen3-vl" } },
+		"vision": { "endpoint": "proxy", "id": "claude-sonnet-4" } },
 	"allowUserModels": true
 }
 ```
 
-- **Two backend types.** `litellm` discovers its model list from the proxy's
-  `/model/info`; `openai-compatible` must declare its `models` (there is nothing
-  to discover). Costs are per-million USD.
+- **Two backend types.** `litellm` discovers chat models visible to the virtual
+  key at `/v1/model/info`. An optional `models` list narrows those results by ID;
+  without a list, newly available models appear on catalog refresh (five-minute
+  cache). `openai-compatible` requires an explicit `models` list. Costs are USD
+  per million tokens.
 - **Keys stay in the environment.** `apiKeyEnv` is the *name* of a variable the
   operator sets; the value is never written to the policy file, to any user's
   `auth.json`, or sent to a browser. A policy is invalid if an `apiKeyEnv` is a
   name a user can set, or an endpoint `id` collides with a built-in provider.
-- **Slots.** A slot the user has not set is filled from the operator's; a slot
-  the user set themselves still wins. A fresh user is therefore fully configured
-  and never sees the "set up your models" prompt.
-- **`allowUserModels`** (default `true`) may be `false` to reserve model
-  selection for the operator; the two routes that write a model selection then
-  answer `403` with a fixed sentence and nothing is saved.
+- **Slots.** `strong` is the conversation default, `cheap` covers tasks like
+  graph extraction and research, and `vision` covers visuals and PDF reading.
+  Set all three. Shared defaults do not overwrite personal settings.
+- **`allowUserModels`** controls selection for everyone:
+  - `true` (default): users may choose their own providers and models. Operator
+    slots fill gaps in their settings.
+  - `false`: pin the three operator slots, including thinking levels. Existing
+    session, role and user choices are ignored. Model changes return `403`.
+  - `"shared-only"`: let users pick only from operator endpoints. Personal
+    providers are excluded. Saved selections outside the allowed catalog fall
+    back to the appropriate shared slot without rewriting the record.
+
+  Use a dedicated virtual key with its own model permissions and budget. On
+  NixOS set `services.learnharness.operatorModelsFile` to the policy and
+  `services.learnharness.operatorKeyFiles.OPERATOR_LITELLM_KEY` to the runtime
+  secret path, not the value. Restart the service after rotating credentials.
 - **Invalid file = loud failure.** A malformed policy throws with the reason
   rather than silently falling back to BYOK. A *missing* file is the valid
   "hosted BYOK" configuration.

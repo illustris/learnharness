@@ -53,7 +53,8 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 	 *  false). A deployment fact read from /api/settings — never part of the
 	 *  record — so the control is honestly disabled instead of letting the user
 	 *  pick something the server will refuse. */
-	const [managed, setManaged] = useState(false);
+	const [selectionLocked, setManaged] = useState(false);
+	const managed = catalog?.allowUserModels === undefined ? selectionLocked : catalog.allowUserModels === false;
 	const containerRef = useRef<HTMLDivElement>(null);
 	const interactions = useInteractionLayers();
 
@@ -100,14 +101,21 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 	// failed record read must not report a provisional global preference as
 	// this session's identity (including to the Send guard). Draft mode is
 	// the strong slot itself.
-	const strong = models?.strong;
-	const override: ChatSettings | undefined = chatId
-		? session ? {
-				model: session.settings?.model ?? strong?.model,
-				thinkingLevel: session.settings?.thinkingLevel ?? strong?.thinkingLevel,
-			} : undefined
+	// The catalog carries resolved slots; never write those inherited values
+	// back into the user's settings when changing a different slot.
+	const strong = catalog?.allowUserModels !== undefined ? catalog.slots.strong ?? undefined : models?.strong;
+	const saved = session?.settings;
+	const blocked = catalog?.allowUserModels === "shared-only" && saved?.model &&
+		!catalog.models.some((m) => m.provider === saved.model?.provider && m.id === saved.model.id);
+	const override: ChatSettings | undefined = chatId && !managed
+		? session && (blocked ? strong : {
+			model: saved?.model ?? strong?.model,
+			thinkingLevel: saved?.thinkingLevel ?? strong?.thinkingLevel,
+		})
 		: strong;
 	const effectiveId = override?.model?.id;
+	const unavailable = managed && catalog?.allowUserModels === false && effectiveId &&
+		!catalog.models.some((m) => m.provider === override?.model?.provider && m.id === effectiveId);
 	const effectiveProvider = override?.model?.provider;
 	useEffect(() => {
 		onModelChange?.(effectiveProvider && effectiveId ? `${effectiveProvider}:${effectiveId}` : undefined);
@@ -286,6 +294,7 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 
 	return (
 		<div ref={containerRef} className="relative flex items-center gap-1.5" data-testid="model-control" data-managed={managed || undefined}>
+			{unavailable && <span role="alert" className="text-xs text-error">Shared model unavailable. Contact your administrator.</span>}
 			<Hint
 				label={managed ? MODEL_SELECTION_MANAGED : effectiveId ? `${effectiveProvider ? `${effectiveProvider}:` : ""}${effectiveId}` : "Model selector"}
 				action={managed ? undefined : "open-model-picker"}
@@ -324,12 +333,12 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 			{/* The shared dropdown body (extracted 2026-09-20): the agent
 			    settings' slot selects and the setup dialog use the exact same
 			    one. */}
-			{open === "model" && (
+			{!managed && open === "model" && (
 				<MenuShell
 					anchorRef={containerRef}
 					testid="model-menu" onClose={() => { setOpen(null); return "closed"; }}
 					preferredSide="up"
-					menuClass="flex w-[22rem] flex-col rounded-xl border bg-card p-2 text-xs shadow-xl"
+					menuClass="flex w-[22rem] max-md:inset-x-2! max-md:mx-auto max-md:max-w-[calc(100vw-1rem)] flex-col rounded-xl border bg-card p-2 text-xs shadow-xl"
 				>
 					{error && <div className="mb-1.5 text-destructive">{error}</div>}
 					<ModelMenuList
@@ -339,14 +348,14 @@ export function ModelControl({ chatId, onModelChange }: { chatId?: string; onMod
 						onPick={pickModel}
 						footer={
 							catalog && catalog.models.length === 0
-								? "No models — add a provider key in Providers"
+								? catalog.allowUserModels === "shared-only" ? "No shared models available" : "No models — add a provider key in Providers"
 								: undefined
 						}
 					/>
 				</MenuShell>
 			)}
 
-			{open === "thinking" && (
+			{!managed && open === "thinking" && (
 				<MenuShell
 					anchorRef={containerRef}
 					testid="thinking-menu" onClose={() => { setOpen(null); return "closed"; }}

@@ -395,8 +395,10 @@ export function KeysSection({
 	 *  while mounted too — the settings dialog's while-open retarget
 	 *  pattern. undefined = nothing seeded. */
 	initialRow,
+	sharedProvidersOnly = false,
 }: {
 	initialRow?: string;
+	sharedProvidersOnly?: boolean;
 }) {
 	const { section: dictation, selectedEngine: engine, load: loadDictationConfig } = useDictationLanguage();
 	const [statuses, setStatuses] = useState<AuthKeyStatus[] | null>(null);
@@ -456,6 +458,7 @@ export function KeysSection({
 		} finally {
 			setLoading(false);
 		}
+		if (sharedProvidersOnly) return;
 		// Best-effort and independent: the custom endpoint's status must never
 		// blank the provider-key list above if its fetch fails.
 		try {
@@ -542,6 +545,7 @@ export function KeysSection({
 
 	return (
 		<div ref={editorScopeRef} className="contents">
+			{sharedProvidersOnly ? <p className="text-xs text-muted-foreground">Inference providers are managed by your administrator.</p> : <>
 			<SettingsGroup label="Model API keys" testid="group-provider-keys">
 				{providerRows.map((status) => (
 					<KeyTableRow
@@ -638,6 +642,7 @@ export function KeysSection({
 				<ClaudeCodeInstallationStatus />
 				<AntigravityInstallationStatus />
 			</SettingsGroup>
+			</>}
 
 			<SettingsGroup label="Dictation" testid="group-dictation">
 				<DictationEngineSetting />

@@ -124,6 +124,8 @@ export interface LiteLLMProviderSpec {
 	label: string;
 	baseUrl: string;
 	apiKeyEnv: string;
+	/** Narrow the proxy's catalog, never synthesize a model the key can't see. */
+	allowedIds?: ReadonlySet<string>;
 }
 
 /** Normalize a LiteLLM base URL: a trailing /v1 is optional. */
@@ -146,7 +148,8 @@ export function createLiteLLMProvider(spec: LiteLLMProviderSpec): Provider {
 		// request by model.provider), so the fetch is bound to the spec.
 		fetchModels: async (context) => {
 			const models = await fetchLiteLLMModels(context);
-			return models.map((model) => ({ ...model, provider: spec.id }));
+			return models.filter((model) => !spec.allowedIds || spec.allowedIds.has(model.id))
+				.map((model) => ({ ...model, provider: spec.id }));
 		},
 		api: openAICompletionsApi(),
 	});
@@ -159,15 +162,10 @@ export function liteLLMProvider(): Provider | undefined {
 	return createLiteLLMProvider({ id: LITELLM_PROVIDER_ID, label: "LiteLLM", baseUrl, apiKeyEnv: "LITELLM_API_KEY" });
 }
 
-/** Refresh bookkeeping per endpoint (the env proxy AND any operator-defined
- *  one): last successful fetch, and the shared in-flight promise. */
+// The provider owns the mutable catalog. Share in-flight refreshes only when
+// the callers actually share that provider (not just its string id).
 interface RefreshState { fetchedAt: number; inflight?: Promise<void> }
-const refreshStates = new Map<string, RefreshState>();
-function refreshState(id: string): RefreshState {
-	let state = refreshStates.get(id);
-	if (!state) refreshStates.set(id, (state = { fetchedAt: 0 }));
-	return state;
-}
+const refreshStates = new WeakMap<Provider, RefreshState>();
 
 /** Refetch a LiteLLM-speaking endpoint's catalog when it is older than
  *  CATALOG_TTL_MS (or empty). Concurrent callers share one request; a failed
@@ -175,8 +173,10 @@ function refreshState(id: string): RefreshState {
  *  `providerId` defaults to the env-configured proxy, so the existing caller
  *  is unchanged; an operator endpoint passes its own id. */
 export function refreshLiteLLMModels(models: Models, providerId: string = LITELLM_PROVIDER_ID): Promise<void> {
-	if (!models.getProvider(providerId)) return Promise.resolve();
-	const state = refreshState(providerId);
+	const provider = models.getProvider(providerId);
+	if (!provider) return Promise.resolve();
+	let state = refreshStates.get(provider);
+	if (!state) refreshStates.set(provider, (state = { fetchedAt: 0 }));
 	if (Date.now() - state.fetchedAt < CATALOG_TTL_MS && models.getModels(providerId).length > 0) return Promise.resolve();
 	state.inflight ??= models
 		.refresh({ providers: [providerId] })

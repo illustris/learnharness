@@ -32,7 +32,7 @@ import { setFileAccessPolicy } from "../agent/tools/file-access.ts";
 import { fileAccessPolicy } from "./file-access.ts";
 import { collectToolCallIds } from "./pi/call-ids.ts";
 import { providerEventNote } from "../agent/provider-events.ts";
-import { effectiveSettings, stores } from "./stores.ts";
+import { effectiveConversationSpec, effectiveSettings, inferenceSettings, stores } from "./stores.ts";
 import { getPluginAgentContributions, getPluginHost } from "./plugins.ts";
 import { preparePluginQuestionSubmission, reconcilePluginQuestionCompatibility, type QuestionTypeResolver } from "./plugin-questions.ts";
 import { searchAvailable, searchProvider } from "./search.ts";
@@ -43,7 +43,6 @@ import { CLAUDE_CODE_PROVIDER } from "../core/contracts/claude-code.ts";
 import {
 	extractionEnabled,
 	graphToolsEnabled,
-	resolveConversationSpec,
 	resolveRoleSpec,
 } from "../core/settings-resolution.ts";
 import { modelsNotConfigured, providerKeyMissing as providerKeyMissingEnvelope, ROLE_SLOT, type ModelSlotName, type ProviderKeyMissing } from "../core/settings.ts";
@@ -60,7 +59,7 @@ import { samePluginQuestionOccurrence } from "../core/plugin-questions.ts";
 import { composeInstructions } from "../agent/teacher-agent.ts";
 import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight } from "./compaction.ts";
 import { COMPACTION_RESERVE_TOKENS } from "../core/compaction.ts";
-import { catalogContextLimits, refreshConnectionCatalog } from "./model-catalog.ts";
+import { catalogContextLimits, refreshConnectionCatalog, refreshOperatorCatalog } from "./model-catalog.ts";
 import { emit } from "../core/event-bus.ts";
 import { settledTurnResponse } from "./turn-runs.ts";
 import { asAgentMessages, type LhMessage } from "../core/native-messages.ts";
@@ -111,6 +110,7 @@ const jobRunner = createJobRunner({
 	chatStore: stores.chatStore,
 	jobStore: stores.jobStore,
 	deliver: deliverJobResult,
+	prepareModels: () => refreshOperatorCatalog(),
 	// BYOK (owner, 2026-09-22): job engines resolve the chain — role
 	// override → slot → NOTHING — read FRESH per job (a settings PUT
 	// between dispatch and spawn lands); an empty chain flows through as
@@ -137,15 +137,8 @@ export const extraction = createExtractionPipeline({
 	getChunkTokens: () => effectiveSettings().graph.extractionChunkTokens,
 	stageProvider: (role) => resolveStageProvider(role),
 	prepareStages: () => {
-		const providers = [resolveStageProvider("extractor"), resolveStageProvider("auditor")];
-		// Do not contact a catalog when one stage has no configured model.
-		if (providers.some((provider) => !provider)) return undefined;
-		const chatGPT = providers.includes("chatgpt");
-		const native = providers.find((provider) => provider !== "chatgpt" && isSubscriptionProvider(provider));
-		if (!chatGPT && !native) return undefined;
-		// The native provider IDs share one snapshot transport. Refresh each
-		// needed transport once, through the existing catalog owner.
-		return refreshConnectionCatalog(chatGPT && native ? undefined : chatGPT ? "chatgpt" : native);
+		const preparation = refreshOperatorCatalog();
+		return preparation ? preparation.then(prepareStageSubscriptions) : prepareStageSubscriptions();
 	},
 	// BYOK (owner, 2026-09-22): the extraction stages resolve the chain —
 	// role override → slot → NOTHING — read FRESH per stage call; an empty
@@ -172,23 +165,28 @@ setTurnRunner(async (chatId, input) => {
 	await res.arrayBuffer().catch(() => undefined);
 	return res.status;
 });
-/** The settings-resolved engine for one role — BYOK (owner, 2026-09-22):
- *  the chain (role override → slot → NOTHING) may end empty, and undefined
- *  flows through to the per-need refusal gates (runner/extraction), read
- *  FRESH so a settings PUT between dispatch and spawn lands. */
+/** Resolve subscriptions only once operator discovery has settled. */
+function prepareStageSubscriptions(): Promise<void> | undefined {
+	const providers = [resolveStageProvider("extractor"), resolveStageProvider("auditor")];
+	if (providers.some((provider) => !provider)) return undefined;
+	const chatGPT = providers.includes("chatgpt");
+	const native = providers.find((provider) => provider !== "chatgpt" && isSubscriptionProvider(provider));
+	if (chatGPT || native) return refreshConnectionCatalog(chatGPT && native ? undefined : chatGPT ? "chatgpt" : native);
+}
+
 function resolveStageProvider(role: ModelRole): string | undefined {
-	return resolveRoleSpec(role, stores.settingsStore.readSettings())?.provider;
+	return resolveRoleSpec(role, inferenceSettings().record)?.provider;
 }
 
 function resolveEngine(role: ModelRole): PiEngine | undefined {
-	const spec = resolveRoleSpec(role, stores.settingsStore.readSettings());
+	const spec = resolveRoleSpec(role, inferenceSettings().record);
 	return spec ? piEngineForSpec(spec, true, undefined, retentionForSlot(ROLE_SLOT[role])) : undefined;
 }
 
 /** Slot policy is independent of model overrides. Read fresh per operation,
  * including parked conversations, background loops and compaction. */
 function retentionForSlot(slot: ModelSlotName) {
-	return () => stores.settingsStore.readSettings()?.models?.[slot]?.cacheRetention;
+	return () => inferenceSettings().record?.models?.[slot]?.cacheRetention;
 }
 
 setJobRespawn((jobId) => void jobRunner.runJob(jobId));
@@ -301,8 +299,10 @@ export async function handleChatInput(
 	// Placement is deliberate: BEFORE beginTurn (no liveness effects), the
 	// write-ahead persist (nothing durable changes), and every downstream
 	// resolution (jobs/extraction gate per-need on their own tiers).
+	const discovery = refreshOperatorCatalog();
+	if (discovery) await discovery;
 	const effective = effectiveSettings();
-	const conversation = resolveConversationSpec(record.settings, effective.models.strong);
+	const conversation = effectiveConversationSpec(record.settings);
 	if (!conversation) {
 		const envelope = modelsNotConfigured(["strong"]);
 		console.info(`[chat ${chatId}] turn refused — ${JSON.stringify(envelope)}`);
@@ -464,7 +464,7 @@ export async function handleChatInput(
 		if (record.createdAt !== capturedSession.createdAt || record.kind !== capturedSession.kind) return false;
 		try {
 			if (checkModel) {
-				const spec = resolveConversationSpec(record.settings, effectiveSettings().models.strong);
+				const spec = effectiveConversationSpec(record.settings);
 				if (!spec || JSON.stringify(spec) !== capturedConversation) return false;
 				const checked = piEngineForSpec(spec, () => callPurpose.background, lifecycle, retentionForSlot("strong"));
 				if (submissionImagePolicyKey(checked) !== capturedPolicy || checked.level !== conversationEngine.level) return false;
@@ -942,7 +942,7 @@ export async function handleChatInput(
 				if (process.env.NODE_ENV !== "test" && !pendingSideBudgetError && (!requestCycle || requestCycle.dispatched))
 					kickCompaction(() => {
 						const fresh = effectiveSettings();
-						const spec = resolveConversationSpec(stores.chatStore.getChat(chatId)?.settings, fresh.models.strong);
+						const spec = effectiveConversationSpec(stores.chatStore.getChat(chatId)?.settings);
 						if (!spec || !connectionBackgroundAllowed(spec.provider)) return null;
 						let kickEngine: PiEngine;
 						try { kickEngine = piEngineForSpec(spec, true, undefined, retentionForSlot("strong")); } catch { return null; }

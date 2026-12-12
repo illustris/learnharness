@@ -208,6 +208,7 @@ export function SettingsDialogBody({
 	const [fileAccessError, setFileAccessError] = useState<string | null>(null);
 	/** Hosted mode: the operator owns file access; the editor is hidden. */
 	const [fileAccessManaged, setFileAccessManaged] = useState(false);
+	const [sharedProvidersOnly, setSharedProvidersOnly] = useState(false);
 	// MenuShell open-count — drives the content column's scroll lock.
 	const [openMenus, setOpenMenus] = useState(0);
 	const contentRef = useRef<HTMLDivElement | null>(null);
@@ -300,10 +301,11 @@ export function SettingsDialogBody({
 			.then((r) =>
 				r.ok ? r.json() : Promise.reject(new Error(`status ${r.status}`)),
 			)
-			.then((body: { settings: UserSettings | null; fileAccessError?: string; fileAccessManaged?: boolean }) => {
+			.then((body: { settings: UserSettings | null; fileAccessError?: string; fileAccessManaged?: boolean; sharedProvidersOnly?: boolean }) => {
 				// A static fact about the deployment (hosted mode), not part of the
 				// record's write ordering — set directly, never raced.
 				if (alive && body.fileAccessManaged) setFileAccessManaged(true);
+				if (alive && body.sharedProvidersOnly) setSharedProvidersOnly(true);
 				applyLoaded(body.settings ?? { version: CURRENT_SETTINGS_VERSION }, body.fileAccessError ?? null);
 			})
 			.catch(() => applyLoaded(null));
@@ -441,17 +443,17 @@ export function SettingsDialogBody({
 					</Hint>
 			</header>
 
-			<div className="flex min-h-0 flex-1">
+			<div className="flex min-h-0 flex-1 max-md:flex-col">
 				{/* Left nav — mono labels and theme-inherited decorative icons,
 					    active = bg-accent. */}
 				<nav
 					aria-label="Settings sections"
 					data-testid="settings-nav"
-					className="flex min-h-0 w-48 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border p-2"
+					className="flex min-h-0 w-48 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border p-2 max-md:w-full max-md:flex-row max-md:overflow-x-auto max-md:border-r-0 max-md:border-b"
 				>
 					{navSections.map((s, index) => (
 						<div key={s.id} className="shrink-0">
-							{index === SECTIONS.length && <hr className="my-2 border-border" />}
+							{index === SECTIONS.length && <hr className="my-2 border-border max-md:hidden" />}
 							<button
 								type="button"
 								data-testid={`settings-nav-${s.id}`}
@@ -466,7 +468,7 @@ export function SettingsDialogBody({
 								{s.icon && <s.icon aria-hidden="true" focusable="false" className="size-3.5 shrink-0" />}
 								<span className="min-w-0">{s.label}</span>
 							</button>
-							{s.id === "plugins" && <hr className="my-2 border-border" />}
+							{s.id === "plugins" && <hr className="my-2 border-border max-md:hidden" />}
 						</div>
 					))}
 				</nav>
@@ -519,7 +521,7 @@ export function SettingsDialogBody({
 							)}
 							{active === "keys" && (
 								<SettingsSection title="Providers" testid="section-keys">
-									<KeysSection initialRow={initialRow ?? undefined} />
+									<KeysSection initialRow={initialRow ?? undefined} sharedProvidersOnly={sharedProvidersOnly} />
 								</SettingsSection>
 							)}
 							{active === "agent" && (

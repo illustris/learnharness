@@ -11,10 +11,9 @@ import {
 	OPERATOR_MODELS_VERSION,
 	operatorEnvNames,
 	parseOperatorModels,
-	type OperatorModels,
 	type OperatorModel,
 } from "../src/core/operator-models.ts";
-import type { EffectiveSlot } from "../src/core/settings-resolution.ts";
+import type { UserSettings } from "../src/core/settings.ts";
 
 const model = (id: string, extra: Partial<Omit<OperatorModel, "id">> = {}): OperatorModel => ({ id, ...extra });
 
@@ -101,32 +100,29 @@ describe("parseOperatorModels", () => {
 });
 
 describe("applyOperatorModels", () => {
-	const empty: Record<"strong" | "cheap" | "vision", EffectiveSlot | null> = { strong: null, cheap: null, vision: null };
 	const policy = parseOperatorModels(validPolicy());
+	const mine = { model: { provider: "anthropic", id: "claude-opus-4" } };
+	const record: UserSettings = { version: 1, models: { strong: mine }, agent: { models: { auditor: mine } } };
 
-	it("with no policy it is the identity — the single-user behavior, unchanged", () => {
-		const user: typeof empty = { strong: { provider: "openai", id: "gpt" }, cheap: null, vision: null };
-		assert.equal(applyOperatorModels(user, undefined, null), user, "the SAME object, not a copy");
+	it("without policy the stored record is untouched", () => {
+		assert.equal(applyOperatorModels(record, null, () => false), record);
 	});
 
-	it("an untouched user gets the operator's slots for all three", () => {
-		const result = applyOperatorModels(empty, undefined, policy);
-		assert.deepEqual(result.strong, { provider: "proxy", id: "claude-sonnet-4", thinkingLevel: "high" });
-		assert.deepEqual(result.cheap, { provider: "local", id: "qwen3-32b" });
-		assert.deepEqual(result.vision, { provider: "local", id: "qwen3-vl" });
+	it("a fresh user inherits the slots, including only explicitly configured thinking levels", () => {
+		assert.deepEqual(applyOperatorModels(null, policy, () => false)?.models, {
+			strong: { model: { provider: "proxy", id: "claude-sonnet-4" }, thinkingLevel: "high" },
+			cheap: { model: { provider: "local", id: "qwen3-32b" } },
+			vision: { model: { provider: "local", id: "qwen3-vl" } },
+		});
 	});
 
-	it("a slot the USER set wins; the others still come from the operator", () => {
-		const mine: EffectiveSlot = { provider: "anthropic", id: "claude-opus-4" };
-		const record = { strong: { model: { provider: "anthropic", id: "claude-opus-4" } } };
-		const result = applyOperatorModels({ ...empty, strong: mine }, record, policy);
-		assert.equal(result.strong, mine, "the user's own pick is untouched");
-		assert.deepEqual(result.cheap, { provider: "local", id: "qwen3-32b" }, "the unset slots are still filled");
-	});
-
-	it("an operator slot leaves an unset thinking level unset (the engine's default order applies)", () => {
-		const cheap = applyOperatorModels(empty, undefined, policy).cheap;
-		assert.ok(cheap, "the cheap slot is filled by the operator");
-		assert.equal("thinkingLevel" in cheap, false);
+	it("fixed slots suppress stored user and role pins without losing them when BYOK resumes", () => {
+		const locked = applyOperatorModels(record, { ...policy, allowUserModels: false }, () => true);
+		assert.equal(locked?.models?.strong?.model?.provider, "proxy");
+		assert.equal(locked?.agent?.models?.auditor, undefined);
+		const open = applyOperatorModels(record, policy, () => false);
+		assert.equal(open?.models?.strong, mine);
+		assert.equal(open?.agent?.models?.auditor, mine);
+		assert.equal(open?.models?.cheap?.model?.id, "qwen3-32b");
 	});
 });

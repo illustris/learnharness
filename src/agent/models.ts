@@ -29,7 +29,7 @@ import { nativeSubscriptionStream } from "./subscription-stream.ts";
 import { createLiteLLMProvider, liteLLMProvider, refreshLiteLLMModels } from "./litellm.ts";
 import { buildOpenAiCompatibleProvider } from "./openai-compatible.ts";
 import { normalizeBaseUrl } from "../core/settings.ts";
-import type { OperatorModels } from "../core/operator-models.ts";
+import { operatorAllowsModel, MODEL_SELECTION_MANAGED, type OperatorModels } from "../core/operator-models.ts";
 
 /** App identity is immutable and shared by Models and every native Agent.
  * Agent's default Pi attribution otherwise overrides the Models identity. */
@@ -108,8 +108,9 @@ export function configureUserAuthContext(source: UserAuthSource): void {
 /** One collection PER USER, on globalThis (the repo's singleton idiom: every
  *  separately compiled Next entry sees the same map). A user's collection
  *  carries that user's auth context, so their keys serve only their turns. */
-interface UserCollectionsGlobal { __lhUserModels?: Map<string, MutableModels> }
-function userCollections(): Map<string, MutableModels> {
+interface UserCollection { policy: OperatorModels | null; models: MutableModels }
+interface UserCollectionsGlobal { __lhUserModels?: Map<string, UserCollection> }
+function userCollections(): Map<string, UserCollection> {
 	const g = globalThis as typeof globalThis & UserCollectionsGlobal;
 	return (g.__lhUserModels ??= new Map());
 }
@@ -145,11 +146,14 @@ function operatorProvidersFor(policy: OperatorModels | null): Provider[] {
 	if (!policy) return [];
 	if (operatorProviders?.policy !== policy) {
 		operatorProviders = { policy, providers: policy.endpoints.map((endpoint) => {
-			if (endpoint.type === "litellm") return createLiteLLMProvider({ id: endpoint.id, label: endpoint.label, baseUrl: endpoint.baseUrl, apiKeyEnv: endpoint.apiKeyEnv });
+			if (endpoint.type === "litellm") return createLiteLLMProvider({
+				id: endpoint.id, label: endpoint.label, baseUrl: endpoint.baseUrl, apiKeyEnv: endpoint.apiKeyEnv,
+				allowedIds: endpoint.models && new Set(endpoint.models.map((model) => model.id)),
+			});
 			const models = endpoint.models ?? [];
 			return buildOpenAiCompatibleProvider({
 				baseUrl: normalizeBaseUrl(endpoint.baseUrl),
-				models,
+				models: models.map(({ id, reasoning, vision, contextWindow, maxTokens }) => ({ id, reasoning, image: vision, context: contextWindow, maxTokens })),
 				apiKeyEnv: endpoint.apiKeyEnv,
 				options: {
 					providerId: endpoint.id,
@@ -164,9 +168,12 @@ function operatorProvidersFor(policy: OperatorModels | null): Provider[] {
 
 /** Build a fresh collection with every provider registered (the one-time
  *  init body, shared by the legacy and the per-user paths). */
-function buildCollection(authContext?: AuthContext): MutableModels {
+function buildCollection(operator: OperatorModels | null, authContext?: AuthContext): MutableModels {
 	const built = createModels({ identity: APP_IDENTITY, ...(authContext ? { authContext } : {}) });
-	const operator = operatorPolicy?.() ?? null;
+	if (operator && operator.allowUserModels !== true) {
+		for (const provider of operatorProvidersFor(operator)) built.setProvider(provider);
+		return built;
+	}
 	for (const provider of builtinProviders()) {
 		// Keep the native Bedrock implementation reachable by standalone tracing.
 		// Pi's default Node-only loader hides this import from bundlers. Only
@@ -206,18 +213,19 @@ function buildCollection(authContext?: AuthContext): MutableModels {
 export function piModels(): MutableModels {
 	const userTag = userAuthSource?.currentUserTag();
 	if (userTag === undefined) {
-		collection ??= buildCollection();
+		collection ??= buildCollection(operatorPolicy?.() ?? null);
 		providerSource?.sync(collection);
 		return collection;
 	}
 	const collections = userCollections();
-	let userCollection = collections.get(userTag);
-	if (!userCollection) {
-		userCollection = buildCollection(userAuthSource!.build(userTag));
-		collections.set(userTag, userCollection);
+	const policy = operatorPolicy?.() ?? null;
+	let entry = collections.get(userTag);
+	if (!entry || entry.policy !== policy) {
+		entry = { policy, models: buildCollection(policy, userAuthSource!.build(userTag)) };
+		collections.set(userTag, entry);
 	}
-	providerSource?.sync(userCollection);
-	return userCollection;
+	if (!policy || policy.allowUserModels === true) providerSource?.sync(entry.models);
+	return entry.models;
 }
 
 /** OpenRouter API key (BYOK); tests never read this — they inject engines. */
@@ -313,6 +321,8 @@ function withGoogleSignatureGuard(
  *  hardcodes OpenRouter's. */
 export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (() => boolean) = true, lifecycle?: ChatGPTDispatchLifecycle, cacheRetention?: () => CacheRetention | undefined): PiEngine {
 	const models: Models = piModels();
+	const policy = operatorPolicy?.() ?? null;
+	if (!operatorAllowsModel(policy, spec)) throw new Error(MODEL_SELECTION_MANAGED);
 	const nativeId = nativeSubscriptionId(spec.provider);
 	const registeredModel = spec.provider === "chatgpt" ? chatGPTModel(spec.id) : nativeId ? nativeSubscriptionModel(spec.provider, spec.id) : models.getModel(spec.provider, spec.id);
 	const custom = providerSource?.isCustom(spec.provider) ?? false;
@@ -339,6 +349,10 @@ export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (
 		// = off on pi-ai's scale). Built-ins keep the factory clamp; custom
 		// requests re-resolve thinking against their current metadata below.
 		streamFn: (requestModel, context, options) => {
+			// A live loop must not keep using an old route after a policy change.
+			if ((operatorPolicy?.() ?? null) !== policy) {
+				return lazyStream(requestModel, async () => { throw new Error("Model policy changed. Retry the request."); });
+			}
 			// Read the slot preference for every operation, not just engine creation.
 			// Unset adds NOTHING: native defaults/env and explicit caller options survive.
 			const retention = cacheRetention?.();

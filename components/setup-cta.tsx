@@ -50,7 +50,8 @@ export function useModelSetup(initialConfigured: boolean) {
 	const [lastConfigured, setLastConfigured] = useState(initialConfigured);
 	const configured = catalog ? savedSlotsConfigured(catalog.slots) : lastConfigured;
 	useEffect(() => { if (catalog) setLastConfigured(savedSlotsConfigured(catalog.slots)); }, [catalog]);
-	return { catalog, configured, zeroKeys: catalog ? !catalog.providers.some((p) => p.keyPresent) : false };
+	const personal = catalog?.allowUserModels ?? true;
+	return { catalog, configured, zeroKeys: personal === true && !!catalog && !catalog.providers.some((p) => p.keyPresent) };
 }
 
 /** A known unavailable route needs an explicit replacement, never an

@@ -14,7 +14,7 @@
  * per user through the auth context (src/server/user-keys.ts).
  */
 
-import { operatorEnvNames } from "../core/operator-models.ts";
+import { operatorEnvNames, type OperatorModels } from "../core/operator-models.ts";
 import { configureOperatorModels } from "../agent/models.ts";
 import { registerOperatorEnvNames } from "./user-keys.ts";
 import { loadOperatorModels } from "./operator-models.ts";
@@ -24,15 +24,13 @@ let registeredEnvNames: string | undefined;
 /** The policy the agent layer should register, or null for none. Also keeps
  *  the operator's key NAMES registered with the per-user auth context, so
  *  those names — and only those — resolve from the operator's environment. */
-function currentPolicy(): ReturnType<typeof loadOperatorModels> {
+function currentPolicy(): OperatorModels | null {
 	const policy = loadOperatorModels();
-	if (policy) {
-		const names = operatorEnvNames(policy);
-		const fingerprint = names.join("\u0000");
-		if (fingerprint !== registeredEnvNames) {
-			registerOperatorEnvNames(names);
-			registeredEnvNames = fingerprint;
-		}
+	const names = policy ? operatorEnvNames(policy) : [];
+	const fingerprint = names.join("\u0000");
+	if (fingerprint !== registeredEnvNames) {
+		registerOperatorEnvNames(names);
+		registeredEnvNames = fingerprint;
 	}
 	return policy;
 }

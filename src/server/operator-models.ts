@@ -26,6 +26,10 @@ export function operatorModelsFile(): string {
 	return path.join(/* turbopackIgnore: true */ PATHS.data, "operator-models.json");
 }
 
+// Compare file contents, not mtimes. Reuse the validated object across route
+// bundles so per-user catalogs survive until the actual policy changes.
+const cache = globalThis as typeof globalThis & { __lhOperatorPolicy?: { text: string; policy: OperatorModels } };
+
 /** The current policy, or null when there is none to apply. Throws when a
  *  present file is invalid. */
 export function loadOperatorModels(): OperatorModels | null {
@@ -38,6 +42,7 @@ export function loadOperatorModels(): OperatorModels | null {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; // hosted BYOK
 		throw new Error(`operator-models.json could not be read: ${(error as Error).message}`);
 	}
+	if (cache.__lhOperatorPolicy?.text === text) return cache.__lhOperatorPolicy.policy;
 	let raw: unknown;
 	try {
 		raw = JSON.parse(text);
@@ -49,16 +54,14 @@ export function loadOperatorModels(): OperatorModels | null {
 	// The operator's key names must never be names a USER can set (their
 	// auth.json could otherwise supply the operator's key).
 	const userKeyNames = [...AUTH_KEYS.map((key) => key.id), ...MODEL_PROVIDER_ENV_VARS, CUSTOM_PROVIDER.envVar];
-	return parseOperatorModels(raw, [...APP_REGISTERED_PROVIDER_IDS, ...builtinProviders().map((provider) => provider.id)], userKeyNames);
+	const policy = parseOperatorModels(raw, [...APP_REGISTERED_PROVIDER_IDS, ...builtinProviders().map((provider) => provider.id)], userKeyNames);
+	cache.__lhOperatorPolicy = { text, policy };
+	return policy;
 }
 
-/** The operator's answer to "may users choose models?" — the ONE rule, shared
- *  by the routes that write a selection and by the settings GET that tells the
- *  UI to render the control disabled. */
-
+/** Only the fixed-slot policy disables selection entirely. */
 export function modelSelectionManaged(): boolean {
-	const policy = loadOperatorModels();
-	return policy !== null && !policy.allowUserModels;
+	return loadOperatorModels()?.allowUserModels === false;
 }
 
 /** The 403 for a model write under a managed policy, or null = no objection. */

@@ -378,8 +378,10 @@ export function KeysSection({
 	 *  while mounted too — the settings dialog's while-open retarget
 	 *  pattern. undefined = nothing seeded. */
 	initialRow,
+	sharedProvidersOnly = false,
 }: {
 	initialRow?: string;
+	sharedProvidersOnly?: boolean;
 }) {
 	const [statuses, setStatuses] = useState<AuthKeyStatus[] | null>(null);
 	const [providers, setProviders] = useState<ProviderKeyInfo[] | undefined>(undefined);
@@ -424,6 +426,7 @@ export function KeysSection({
 		} finally {
 			setLoading(false);
 		}
+		if (sharedProvidersOnly) return;
 		// Best-effort and independent: the custom endpoint's status must never
 		// blank the provider-key list above if its fetch fails.
 		try {
@@ -503,6 +506,7 @@ export function KeysSection({
 
 	return (
 		<div ref={editorScopeRef} className="contents">
+			{sharedProvidersOnly ? <p className="text-xs text-muted-foreground">Inference providers are managed by your administrator.</p> : <>
 			<SettingsGroup label="Model API keys" testid="group-provider-keys">
 				{providerRows.map((status) => (
 					<KeyTableRow
@@ -597,6 +601,7 @@ export function KeysSection({
 			<SettingsGroup label="External CLI" testid="group-external-cli">
 				<ClaudeCodeInstallationStatus />
 			</SettingsGroup>
+			</>}
 
 			{(["Dictation", "Search"] as const).map((label) => <SettingsGroup key={label} label={label} testid={label === "Dictation" ? "group-dictation" : "group-search"}>
 				{toolRows.filter((status) => label === "Dictation" ? status.id === "DEEPGRAM_API_KEY" : status.id !== "DEEPGRAM_API_KEY").map((status) => (

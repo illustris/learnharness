@@ -192,6 +192,28 @@ test("a partial setup's model/thinking edits survive exclusive provider recovery
 	assert.equal(element("setup-thinking-strong").textContent?.trim(), "low▾"); await answer(4, before);
 });
 
+for (const mode of [false, "shared-only"] as const) test(`operator mode ${mode} displays the allowed model instead of a dormant personal selection`, async () => {
+	installFetch();
+	const body = { ...catalog(), allowUserModels: mode };
+	const stale = { model: { provider: "personal", id: "old" }, thinkingLevel: "high" as const };
+	const original = globalThis.fetch;
+	globalThis.fetch = async (input, init) => {
+		if (input === "/api/settings") return Response.json({ settings: { models: { strong: stale } }, modelSelectionManaged: mode === false });
+		if (input === "/api/chats/fixture") return Response.json({ settings: stale });
+		return original(input, init);
+	};
+	await warm(body);
+	let selected: string | undefined;
+	await render(<><Reader /><StatsBar turns={[]} chatId="fixture" onModelChange={(id) => { selected = id; }} />
+		<AgentSection agent={undefined} models={{ strong: stale }} graph={undefined} compaction={undefined}
+			onSectionChange={() => true} onModelsChange={() => assert.fail("unexpected write")} onCompactionChange={() => true} /></>);
+	assert.equal(selected, `${a.provider}:${a.id}`);
+	assert.equal(element("slot-model-strong").textContent, "model:free▾");
+	assert.equal((element("stats-model") as HTMLButtonElement).disabled, mode === false);
+	await click("slot-model-strong");
+	assert.equal(!!document.querySelector('[data-testid="slot-model-menu-strong"]'), mode === "shared-only");
+});
+
 test("Agent opens with cached thinking metadata; refresh and disconnect never clear saved levels", async () => {
 	installFetch(); await warm();
 	const models: ModelsSettings = { strong: { model: { provider: a.provider, id: a.id }, thinkingLevel: "low" } };

@@ -30,8 +30,9 @@
  * lands here.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { isBuiltinThemeId, type AgentSettings, type AppearanceSettings, type ChatSettings, type ModelsSettings } from "@/src/core";
-import { SETTINGS_SECTIONS, allSegmentPaths, clampChatLevel, clampModelsLevels, effectiveSettings, fileAccessConfigurationError, modelSelectionRefusal, promptOverrides, readSettingsRecord, refreshWorkerRequestAdmission, themeStore, validateChatSettings, validateModelsSettings, writeSettingsRecord, type SettingsBodyResult, withUser } from "@/src/server";
+import { SETTINGS_SECTIONS, allSegmentPaths, clampChatLevel, clampModelsLevels, effectiveSettings, fileAccessConfigurationError, loadOperatorModels, modelSelectionRefusal, promptOverrides, readSettingsRecord, refreshOperatorCatalog, refreshWorkerRequestAdmission, sharedModelRefusal, themeStore, validateChatSettings, validateModelsSettings, writeSettingsRecord, type SettingsBodyResult, withUser } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
@@ -49,7 +50,7 @@ async function PUT_handler(request: Request, ctx: { params: Promise<{ section: s
 	}
 	// Hosted mode: the operator may reserve model selection for themselves
 	// (allowUserModels: false). Refused before the body is even read.
-	if (section === "models") {
+	if (section === "models" || section === "chat") {
 		const refused = modelSelectionRefusal();
 		if (refused) return refused;
 	}
@@ -58,6 +59,10 @@ async function PUT_handler(request: Request, ctx: { params: Promise<{ section: s
 	if (!parsed.ok) {
 		return Response.json({ error: parsed.error }, { status: 400 });
 	}
+	if (section === "models" || section === "chat" || (section === "agent" && (parsed.settings as AgentSettings).models)) {
+		const discovery = refreshOperatorCatalog();
+		if (discovery) await discovery;
+	}
 	// Compare against the same record that this whole-section write replaces.
 	const record = readSettingsRecord() ?? { version: 1 };
 	let agentHealed: AgentSettings | undefined;
@@ -65,6 +70,8 @@ async function PUT_handler(request: Request, ctx: { params: Promise<{ section: s
 	// Section-specific cross-validation (against the catalog / the prompt
 	// store) — the parsers only see shapes.
 	if (section === "chat") {
+		const refused = sharedModelRefusal([parsed.settings as ChatSettings]);
+		if (refused) return refused;
 		const verdict = validateChatSettings(parsed.settings as ChatSettings);
 		if (!verdict.ok) {
 			return Response.json({ error: verdict.error, supported: verdict.supported }, { status: 400 });
@@ -74,6 +81,11 @@ async function PUT_handler(request: Request, ctx: { params: Promise<{ section: s
 	// references may survive disconnect, including thinking-preference edits,
 	// so each unavailable slot can be repaired independently of the others.
 	if (section === "models") {
+		// A whole-section save can carry dormant personal pins in untouched siblings.
+		const changes = Object.entries(parsed.settings as ModelsSettings)
+			.filter(([name, slot]) => !isDeepStrictEqual(slot, record.models?.[name as keyof ModelsSettings]));
+		const refused = sharedModelRefusal(changes.map(([, slot]) => slot));
+		if (refused) return refused;
 		const verdict = validateModelsSettings(parsed.settings as ModelsSettings, record.models);
 		if (!verdict.ok) {
 			return Response.json({ error: verdict.error, supported: verdict.supported }, { status: 400 });
@@ -100,6 +112,17 @@ async function PUT_handler(request: Request, ctx: { params: Promise<{ section: s
 		// mirrored back by every write while the disabled toggle couldn't
 		// reach the OFF escape hatch. An ON with a real file stays valid.
 		const agent = parsed.settings as AgentSettings;
+		const policy = loadOperatorModels();
+		if (policy && policy.allowUserModels !== true) {
+			// Tool and prompt updates round-trip the full agent section. Preserve
+			// dormant overrides, but never let a new model evade the slot policy.
+			const previous = record.agent?.models;
+			if (policy.allowUserModels === false && agent.models === undefined && previous) agent.models = previous;
+			if (!isDeepStrictEqual(previous, agent.models)) {
+				const refused = modelSelectionRefusal() ?? sharedModelRefusal(Object.values(agent.models ?? {}));
+				if (refused) return refused;
+			}
+		}
 		const segments = new Set(allSegmentPaths());
 		const orphans: string[] = [];
 		for (const [path, on] of Object.entries(agent.prompts ?? {})) {

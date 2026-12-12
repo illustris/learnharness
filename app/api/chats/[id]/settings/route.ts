@@ -1,5 +1,4 @@
-import { clampChatLevel, effectiveSettings, getChat, modelSelectionRefusal, parseSettingsBody, stores, validateChatSettings, withUser } from "@/src/server";
-import type { ChatSettings } from "@/src/core";
+import { clampChatLevel, effectiveSettings, getChat, modelSelectionRefusal, parseSettingsBody, refreshOperatorCatalog, sharedModelRefusal, stores, validateChatSettings, withUser } from "@/src/server";
 
 /**
  * The per-chat model control (model-control wave): replace-whole settings —
@@ -29,6 +28,10 @@ async function PUT_handler(req: Request, { params }: { params: Promise<{ id: str
 	const parsed = parseSettingsBody(body);
 	if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 });
 
+	const discovery = refreshOperatorCatalog(parsed.settings.model?.provider);
+	if (discovery) await discovery;
+	const disallowed = sharedModelRefusal([parsed.settings]);
+	if (disallowed) return disallowed;
 	const verdict = validateChatSettings(parsed.settings);
 	if (!verdict.ok) {
 		return Response.json({ error: verdict.error, supported: verdict.supported }, { status: 400 });

@@ -1040,6 +1040,7 @@ export function Chat({
 					if (!textRef.current) applyText(draftRef.current);
 					draftRef.current = null;
 				}
+				if ((catalogRef.current?.allowUserModels ?? true) !== true) return;
 				clearError();
 				if (keyRefused && catalogRef.current?.providers.some((p) => p.keyPresent)) openModelPicker();
 				else setSetupOpen(true);

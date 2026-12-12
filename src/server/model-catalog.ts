@@ -27,13 +27,21 @@ import { NATIVE_SUBSCRIPTIONS } from "../core/contracts/subscriptions.ts";
 import { nativeSubscriptionId, nativeSubscriptionConnected, nativeSubscriptionModel, nativeSubscriptionModels, refreshSubscriptionModels } from "../agent/subscription-bridge.ts";
 import { LITELLM_PROVIDER_ID, refreshLiteLLMModels } from "../agent/litellm.ts";
 
+/** Hydrate shared models before cold turns, jobs and settings writes, without
+ *  refreshing unrelated personal connections or relying on a picker visit. */
+export function refreshOperatorCatalog(provider?: string): Promise<void> | undefined {
+	const policy = loadOperatorModels();
+	if (!policy) return;
+	const proxies = policy.endpoints.filter((endpoint) => endpoint.type === "litellm"
+		&& (!provider || endpoint.id === provider) && operatorKeyPresent(endpoint));
+	if (!proxies.length) return;
+	const models = piModels();
+	return Promise.all(proxies.map(({ id }) => refreshLiteLLMModels(models, id))).then(() => undefined);
+}
+
 export async function refreshConnectionCatalog(provider?: string, { notifyCatalogReaders = true } = {}): Promise<void> {
-	// Operator LiteLLM endpoints declare no model list: their catalog is
-	// DISCOVERED. Refresh into the CALLING user's collection (piModels() is
-	// user-aware); the network fetch is shared per endpoint.
-	const operatorLitellm = (loadOperatorModels()?.endpoints ?? [])
-		.filter((endpoint) => endpoint.type === "litellm" && (!provider || endpoint.id === provider))
-		.map((endpoint) => endpoint.id);
+	const operator = refreshOperatorCatalog(provider);
+	if ((loadOperatorModels()?.allowUserModels ?? true) !== true) return operator;
 	await Promise.all([
 		// The subscription bridge still trusts only the bundled OpenAI catalog.
 		!provider || provider === "chatgpt" ? refreshChatGPTModels(getBuiltinModels("openai").filter((m): m is Model<"openai-responses"> => m.api === "openai-responses"), notifyCatalogReaders) : Promise.resolve(),
@@ -42,7 +50,7 @@ export async function refreshConnectionCatalog(provider?: string, { notifyCatalo
 		// or its dedicated status route waits for it, never the shared picker.
 		provider === ANTIGRAVITY_PROVIDER ? refreshAntigravityCatalog() : Promise.resolve(),
 		!provider || provider === LITELLM_PROVIDER_ID ? refreshLiteLLMModels(piModels()) : Promise.resolve(),
-		...operatorLitellm.map((id) => refreshLiteLLMModels(piModels(), id)),
+		operator,
 	]);
 }
 function connectionModel(provider: string, id: string): Model<Api> | undefined {
@@ -55,6 +63,7 @@ import { settingsStore } from "../store/settings.ts";
 import { effectiveSettings } from "./stores.ts";
 import { providerKeyPresent } from "./keys.ts";
 import { loadOperatorModels, operatorKeyPresent } from "./operator-models.ts";
+import { MODEL_SELECTION_MANAGED, operatorAllowsModel, type OperatorModels } from "../core/operator-models.ts";
 import type { ChatSettings } from "../core/contracts/chat.ts";
 import type {
 	CatalogDefaults,
@@ -171,21 +180,17 @@ export function catalogSlots(): SlotPins {
 	return pins;
 }
 
-/** Are all three EFFECTIVE slots filled? The pages' setup CTA keys on this.
- *  Unlike core's slotsConfigured(record.models) — which reads the raw record —
- *  this counts the OPERATOR's slots (hosted mode), so a user who configured
- *  nothing is not told to set up models the operator already provides. */
-export function effectiveSlotsConfigured(): boolean {
-	const slots = effectiveSettings().models;
-	return Boolean(slots.strong && slots.cheap && slots.vision);
-}
-
 /** The providers surface (model slots wave, 2026-09-20): one row per
  *  plain-key model provider (core/auth-keys.ts's pi-ai-derived table),
  *  with keyPresent read env-wins through the keys seam, fresh per call —
  *  saving a key immediately federates the provider into the picker. */
 export function catalogProviders(): CatalogProvider[] {
 	piModels();
+	const policy = loadOperatorModels();
+	const shared = (policy?.endpoints ?? []).map((endpoint) => ({ id: endpoint.id, envVar: "", keyPresent: operatorKeyPresent(endpoint) }));
+	if (policy && policy.allowUserModels !== true) {
+		return shared.filter(({ id }) => policy.allowUserModels !== false || MODEL_SLOTS.some((slot) => policy.slots[slot].endpoint === id));
+	}
 	return MODEL_PROVIDER_KEYS.map((p) => ({
 		id: p.id,
 		envVar: p.envVar,
@@ -200,18 +205,16 @@ export function catalogProviders(): CatalogProvider[] {
 		...(customProviderUsable(effectiveSettings().customProvider)
 			? [{ id: CUSTOM_PROVIDER.id, envVar: CUSTOM_PROVIDER.envVar, keyPresent: customProviderAvailable() }]
 			: []),
-		// Operator endpoints (hosted mode): one row each. keyPresent is the
-		// OPERATOR's key; envVar is blank so the Keys page offers no editor for
-		// it (C7 — the key is never a user's to supply or see).
-		...(loadOperatorModels()?.endpoints ?? []).map((endpoint) => ({ id: endpoint.id, envVar: "", keyPresent: operatorKeyPresent(endpoint) })),
+		...shared,
 	]).sort((a, b) => a.id.localeCompare(b.id));
 }
 
-/** The providers whose key is present — the picker federates exactly
- *  these (a keyless provider's models are unreachable by design; the
- *  Keys page is the discovery surface, same discipline as search). */
-function keyedProviderIds(): Set<string> {
-	return new Set(catalogProviders().filter((p) => p.keyPresent).map((p) => p.id));
+/** The picker, plugin inference and live limits must agree on the catalog. */
+function availableModels(providers: CatalogProvider[], policy: OperatorModels | null): Model<Api>[] {
+	const collection = piModels();
+	const models = providers.filter((p) => p.keyPresent).flatMap((p) => p.id === ANTIGRAVITY_PROVIDER ? antigravityModels() : collection.getModels(p.id));
+	if (!policy || policy.allowUserModels === true) models.push(...chatGPTModels(), ...nativeSubscriptionModels());
+	return policy ? models.filter((model) => operatorAllowsModel(policy, model)) : models;
 }
 
 /** Project one catalog model to the client DTO. */
@@ -243,15 +246,10 @@ export function toModelDto(model: Model<Api>): ModelDto {
  *  server-side through this. No hardcoded fallback exists anywhere:
  *  a model missing here reads limit-null (usage-only, honest render). */
 export function catalogContextLimits(): Map<string, number> {
-	const keyed = keyedProviderIds();
 	const index = new Map<string, number>();
-	for (const provider of piModels().getProviders()) {
-		if (!keyed.has(provider.id) || provider.id === CLAUDE_CODE_PROVIDER || provider.id === ANTIGRAVITY_PROVIDER) continue;
-		for (const model of piModels().getModels(provider.id)) {
-			index.set(`${provider.id}:${model.id}`, model.contextWindow);
-		}
+	for (const model of availableModels(catalogProviders(), loadOperatorModels())) {
+		if (model.provider !== CLAUDE_CODE_PROVIDER && model.provider !== ANTIGRAVITY_PROVIDER) index.set(`${model.provider}:${model.id}`, model.contextWindow);
 	}
-	for (const model of [...chatGPTModels(), ...nativeSubscriptionModels()]) index.set(`${model.provider}:${model.id}`, model.contextWindow);
 	return index;
 }
 
@@ -260,21 +258,18 @@ export function catalogContextLimits(): Map<string, number> {
  *  defaults a settings-less chat runs + the background roles' resolved
  *  pins (the settings UI's per-role default captions). */
 export function modelCatalog(): ModelCatalogResponse {
-	const keyed = keyedProviderIds();
-	const models = piModels()
-		.getProviders()
-		.filter((p) => keyed.has(p.id))
-		.flatMap((p) => piModels().getModels(p.id))
-		.concat(keyed.has(ANTIGRAVITY_PROVIDER) ? antigravityModels() : [])
+	const policy = loadOperatorModels();
+	const providers = catalogProviders();
+	const models = availableModels(providers, policy)
 		.map(toModelDto)
-		.sort((a, b) => (a.provider === b.provider ? a.id.localeCompare(b.id) : a.provider.localeCompare(b.provider)))
-		.concat([...chatGPTModels(), ...nativeSubscriptionModels()].map(toModelDto));
+		.sort((a, b) => (a.provider === b.provider ? a.id.localeCompare(b.id) : a.provider.localeCompare(b.provider)));
 	return {
 		models,
 		defaults: catalogDefaults(),
 		rolePins: catalogRolePins(),
 		slots: catalogSlots(),
-		providers: catalogProviders(),
+		providers,
+		...(policy && { allowUserModels: policy.allowUserModels }),
 	};
 }
 
@@ -290,6 +285,20 @@ export function modelCatalogHttp(): ModelCatalogHttpResponse {
 			return error ? { ...provider, catalogError: error } : provider;
 		}),
 	};
+}
+
+/** Called after discovery. Never admit a personal or unadvertised model
+ *  just because the provider is registered in a local SDK catalog. */
+export function sharedModelRefusal(choices: readonly ChatSettings[]): Response | null {
+	const policy = loadOperatorModels();
+	if (!policy || policy.allowUserModels === true) return null;
+	for (const { model } of choices) {
+		if (policy.allowUserModels === false || (model && (!operatorAllowsModel(policy, model)
+			|| !providerKeyPresent(model.provider) || !connectionModel(model.provider, model.id)))) {
+			return Response.json({ error: MODEL_SELECTION_MANAGED }, { status: 403, headers: { "Cache-Control": "no-store" } });
+		}
+	}
+	return null;
 }
 
 /** One validated outcome for a settings write. */

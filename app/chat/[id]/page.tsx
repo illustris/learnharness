@@ -1,7 +1,8 @@
 import { notFound } from "next/navigation";
 import { ChatFromSeed } from "@/components/chat";
 import { serializeSessionSeed } from "@/components/session-seed";
-import { compactionInFlight, effectiveSlotsConfigured, firstComposerModel, getChat, isTurnRunning, projectNativePoseMessages, readDispatchJobStatuses, readSettingsRecord, turnFailure, withUserPage } from "@/src/server";
+import { slotsConfigured } from "@/src/core";
+import { compactionInFlight, firstComposerModel, getChat, inferenceSettings, isTurnRunning, projectNativePoseMessages, readDispatchJobStatuses, turnFailure, withUserPage } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
@@ -17,13 +18,13 @@ export default withUserPage(async function ChatPage({
 	const [{ id }, { prompt }] = await Promise.all([params, searchParams]);
 	const chat = getChat(id);
 	if (!chat) notFound();
-	const record = readSettingsRecord();
+	const { record, chat: session } = inferenceSettings(chat.settings);
 	const inFlight = isTurnRunning(chat.id);
 	const seedJson = serializeSessionSeed({
 		// Same projection and JSON representation as GET /api/chats/[id].
 		messages: projectNativePoseMessages(chat, inFlight),
 		jobs: readDispatchJobStatuses(chat.id),
-		modelDisplay: firstComposerModel(record?.models, chat.settings),
+		modelDisplay: firstComposerModel(record?.models, session),
 	});
 	return (
 		<ChatFromSeed
@@ -33,7 +34,7 @@ export default withUserPage(async function ChatPage({
 			kind={chat.kind ?? "teach"}
 			seedJson={seedJson}
 			initialError={turnFailure(chat.id)}
-			initialConfigured={effectiveSlotsConfigured()}
+			initialConfigured={slotsConfigured(record?.models)}
 			initialPrompt={prompt}
 			// A teacher turn that outlived its client: the remounted view must
 			// attach (busy shimmer + poll), never resurrect the stale record.

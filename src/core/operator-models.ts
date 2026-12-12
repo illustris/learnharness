@@ -11,8 +11,7 @@
 
 import { z } from "zod";
 import type { ThinkingLevel } from "../../config.ts";
-import type { ModelSlotName, ModelsSettings } from "./settings.ts";
-import type { EffectiveSlot } from "./settings-resolution.ts";
+import { BACKGROUND_MODEL_ROLES, CURRENT_SETTINGS_VERSION, MODEL_SLOTS, type ModelSlotName, type ModelsSettings, type RoleModelOverride, type UserSettings } from "./settings.ts";
 
 export const OPERATOR_MODELS_VERSION = 1 as const;
 
@@ -68,8 +67,8 @@ export const operatorModelsSchema = z.object({
 		cheap: z.object({ endpoint: z.string(), id: z.string(), thinkingLevel: z.string().optional() }).strict(),
 		vision: z.object({ endpoint: z.string(), id: z.string(), thinkingLevel: z.string().optional() }).strict(),
 	}).strict(),
-	/** Default true (owner decision): users may pick models and slots. */
-	allowUserModels: z.boolean().optional(),
+	/** true: BYOK; false: fixed slots; shared-only: pick from operator catalogs. */
+	allowUserModels: z.union([z.boolean(), z.literal("shared-only")]).optional(),
 }).strict();
 
 export interface OperatorModel {
@@ -98,7 +97,7 @@ export interface OperatorModels {
 	version: 1;
 	endpoints: OperatorEndpoint[];
 	slots: { strong: SlotRef; cheap: SlotRef; vision: SlotRef };
-	allowUserModels: boolean;
+	allowUserModels: boolean | "shared-only";
 }
 
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -167,29 +166,57 @@ export function endpointOf(policy: OperatorModels, id: string): OperatorEndpoint
 	return policy.endpoints.find((endpoint) => endpoint.id === id);
 }
 
-/** An operator slot as the FLAT effective-slot shape consumers already read
- *  (provider = the endpoint id, which is the pi-ai provider id). The thinking
- *  level is passed through untouched: unset means the engine's own default
- *  order resolves it, exactly as for a user's unset slot. */
-function effectiveSlot(ref: SlotRef): EffectiveSlot {
-	return { provider: ref.endpoint, id: ref.id, ...(ref.thinkingLevel ? { thinkingLevel: ref.thinkingLevel } : {}) };
+type ModelRef = NonNullable<RoleModelOverride["model"]>;
+
+/** The policy ceiling. Discovery can narrow this further, never widen it. */
+export function operatorAllowsModel(policy: OperatorModels | null, model: ModelRef): boolean {
+	if (!policy) return true;
+	if (policy.allowUserModels === false) {
+		return MODEL_SLOTS.some((name) => {
+			const slot = policy.slots[name];
+			return slot.endpoint === model.provider && slot.id === model.id;
+		});
+	}
+	const endpoint = endpointOf(policy, model.provider);
+	if (!endpoint) return policy.allowUserModels === true;
+	return !endpoint.models || endpoint.models.some((entry) => entry.id === model.id);
 }
 
-/**
- * Compose the effective model slots: for each slot, the USER's choice when
- * they made one, else the OPERATOR's. With no policy (outside hosted mode, or
- * no file) this is the identity — the single-user behavior, unchanged.
- */
+/** Ignore the whole override (including its thinking level) if the model
+ *  no longer belongs to the allowed catalog. Never mutate the saved record. */
+export function permittedOverride<T extends RoleModelOverride>(
+	choice: T | undefined, policy: OperatorModels, discovered: (model: ModelRef) => boolean,
+): T | undefined {
+	if (!choice || policy.allowUserModels === false) return undefined;
+	const { model } = choice;
+	if (!model) return choice;
+	if (!operatorAllowsModel(policy, model)) return undefined;
+	if (policy.allowUserModels === "shared-only" && !discovered(model)) return undefined;
+	return choice;
+}
+
+/** Compose BEFORE role resolution so workers and the UI inherit the same
+ *  defaults. This transient record must never be written to user storage. */
 export function applyOperatorModels(
-	userSlots: Record<ModelSlotName, EffectiveSlot | null>,
-	record: ModelsSettings | undefined,
-	policy: OperatorModels | null,
-): Record<ModelSlotName, EffectiveSlot | null> {
-	if (!policy) return userSlots;
-	const next = { ...userSlots };
-	for (const name of ["strong", "cheap", "vision"] as const) {
-		if (record?.[name]?.model) continue; // the user's own pick wins
-		next[name] = effectiveSlot(policy.slots[name]);
+	record: UserSettings | null, policy: OperatorModels | null, discovered: (model: ModelRef) => boolean,
+): UserSettings | null {
+	if (!policy) return record;
+	const models: ModelsSettings = {};
+	for (const name of MODEL_SLOTS) {
+		const saved = permittedOverride(record?.models?.[name], policy, discovered);
+		const { endpoint, id, thinkingLevel } = policy.slots[name];
+		models[name] = saved?.model ? saved : {
+			model: { provider: endpoint, id }, ...(thinkingLevel ? { thinkingLevel } : {}),
+		};
+	}
+	const next = { version: CURRENT_SETTINGS_VERSION, ...record, models };
+	if (record?.agent?.models) {
+		const overrides: NonNullable<typeof record.agent.models> = {};
+		for (const role of BACKGROUND_MODEL_ROLES) {
+			const choice = permittedOverride(record.agent.models[role], policy, discovered);
+			if (choice) overrides[role] = choice;
+		}
+		next.agent = { ...record.agent, models: overrides };
 	}
 	return next;
 }

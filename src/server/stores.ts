@@ -12,10 +12,12 @@ import { sourceOrganizationStore } from "../store/source-organization.ts";
 import { jobStore } from "../store/jobs.ts";
 import { settingsStore } from "../store/settings.ts";
 import { themeStore } from "../store/themes.ts";
-import { resolveSettings, type EffectiveSettings } from "../core/settings-resolution.ts";
+import { resolveConversationSpec, resolveSettings, resolveSlot, type EffectiveSettings } from "../core/settings-resolution.ts";
+import type { ChatSettings } from "../core/contracts/chat.ts";
+import { piModels } from "../agent/models.ts";
 import { syncCustomProvider } from "./custom-provider.ts";
-import { applyOperatorModels } from "../core/operator-models.ts";
-import { loadOperatorModels } from "./operator-models.ts";
+import { applyOperatorModels, permittedOverride } from "../core/operator-models.ts";
+import { loadOperatorModels, operatorKeyPresent } from "./operator-models.ts";
 import { configureWorkerRequestAdmission } from "../agent/worker-request-admission.ts";
 // Hosted mode: per-user provider keys. Importing this wires the agent
 // layer's per-user pi-ai collections to each user's auth.json (and never to
@@ -36,27 +38,28 @@ export const stores = {
 
 export type Stores = typeof stores;
 
-/**
- * The resolved view of the settings record (core/settings-resolution.ts):
- * every knob concrete over its factory default — EXCEPT MODELS (BYOK all
- * the way down, owner 2026-09-22): no factory pins exist, so an unset model
- * slot resolves to null and per-need refusal gates fire downstream. Read
- * fresh on every call — the record is a small file and turns are rare, so
- * no caching layer (stale toggles after a settings PUT would be worse).
- *
- * HOSTED MODE: an unset slot is then filled from the OPERATOR's policy
- * (operator-models.json), so every user has working models without
- * configuring anything. A slot the user set themselves always wins. With no
- * policy this is the plain resolved record — unchanged. The policy is read
- * fresh each call, so an operator edit applies without a restart; an INVALID
- * policy throws here, loudly, exactly as at boot.
- */
-export function effectiveSettings(): EffectiveSettings {
+/** Read a single policy snapshot for the session, slots and role overrides. */
+export function inferenceSettings(chat?: ChatSettings) {
 	const record = settingsStore.readSettings();
-	const base = resolveSettings(record);
-	const operator = loadOperatorModels();
-	if (!operator) return base;
-	return { ...base, models: applyOperatorModels(base.models, record?.models, operator) };
+	const policy = loadOperatorModels();
+	if (!policy) return { record, chat };
+	const discovered = (model: { provider: string; id: string }) => {
+		const endpoint = policy.endpoints.find((entry) => entry.id === model.provider);
+		return !!endpoint && operatorKeyPresent(endpoint) && !!piModels().getModel(model.provider, model.id);
+	};
+	return {
+		record: applyOperatorModels(record, policy, discovered),
+		chat: permittedOverride(chat, policy, discovered),
+	};
+}
+
+export function effectiveConversationSpec(settings?: ChatSettings) {
+	const { chat, record } = inferenceSettings(settings);
+	return resolveConversationSpec(chat, resolveSlot(record?.models?.strong));
+}
+
+export function effectiveSettings(): EffectiveSettings {
+	return resolveSettings(inferenceSettings().record);
 }
 
 // Runtime policy is supplied at the composition root, never imported by agents.

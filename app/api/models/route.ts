@@ -1,4 +1,4 @@
-import { modelCatalogHttp, refreshConnectionCatalog, refreshModelCatalog, withUser } from "@/src/server";
+import { loadOperatorModels, modelCatalogHttp, refreshOperatorCatalog, refreshConnectionCatalog, refreshModelCatalog, withUser } from "@/src/server";
 import type { ModelCatalogHttpRefreshResponse } from "@/src/core";
 
 const headers = { "Cache-Control": "no-store" };
@@ -18,8 +18,11 @@ async function GET_handler() {
 
 /** Only this explicit action may contact pi.dev. The API Proxy guards it. */
 async function POST_handler() {
-	let outcome;
-	try { outcome = await refreshModelCatalog(); }
+	let outcome: ModelCatalogHttpRefreshResponse["outcome"];
+	try {
+		await refreshOperatorCatalog();
+		outcome = (loadOperatorModels()?.allowUserModels ?? true) === true ? await refreshModelCatalog() : "no-providers";
+	}
 	catch { return Response.json({ error: "Model catalog refresh failed" }, { status: 502, headers }); }
 	return Response.json({ outcome, catalog: modelCatalogHttp() } satisfies ModelCatalogHttpRefreshResponse, { headers });
 }

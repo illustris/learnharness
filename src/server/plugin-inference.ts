@@ -74,8 +74,8 @@ class PluginStream extends AssistantMessageEventStream {
 	}
 }
 
-/** Last-known host catalog only: this does not refresh accounts behind the
- * plugin's back. Connection refresh remains owned by existing Providers flows.
+/** Hydrate operator endpoints only; personal connection refresh remains owned
+ * by existing Providers flows.
  * All inference uses existing transports (including consent, quota and scope
  * cancellation), with no API-key fallback or automatic background→user retry. */
 export function createPluginInference(
@@ -88,7 +88,11 @@ export function createPluginInference(
 		check(signal);
 		if (injected) return Promise.resolve(injected);
 		return defaults ??= Promise.all([import("./model-catalog.ts"), import("../agent/models.ts"), import("./keys.ts")]).then(([catalog, models, keys]) => ({
-			catalog: catalog.modelCatalog, providerKeyPresent: keys.providerKeyPresent, engineForSpec: models.piEngineForSpec,
+			catalog: async () => {
+				await catalog.refreshOperatorCatalog();
+				return catalog.modelCatalog();
+			},
+			providerKeyPresent: keys.providerKeyPresent, engineForSpec: models.piEngineForSpec,
 			prepareModel: (provider) => provider === ANTIGRAVITY_PROVIDER ? catalog.refreshConnectionCatalog(provider) : undefined,
 		}));
 	};

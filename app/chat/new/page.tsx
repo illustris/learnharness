@@ -1,6 +1,7 @@
 import { NewSession } from "@/components/new-session";
 import { ComposerModelDisplay } from "@/components/model-picker";
-import { effectiveSlotsConfigured, firstComposerModel, readSettingsRecord, withUserPage } from "@/src/server";
+import { firstComposerModel, inferenceSettings, withUserPage } from "@/src/server";
+import { slotsConfigured } from "@/src/core";
 
 export const dynamic = "force-dynamic";
 
@@ -21,10 +22,10 @@ export default withUserPage(async function NewSessionPage({
 	searchParams: Promise<{ mode?: string }>;
 }) {
 	const { mode } = await searchParams;
-	const record = readSettingsRecord();
+	const { record } = inferenceSettings();
 	return (
 		<ComposerModelDisplay seed={firstComposerModel(record?.models)}>
-			<NewSession initialConfigured={effectiveSlotsConfigured()} mode={mode === "practice" ? "practice" : "teach"} />
+			<NewSession initialConfigured={slotsConfigured(record?.models)} mode={mode === "practice" ? "practice" : "teach"} />
 		</ComposerModelDisplay>
 	);
 });

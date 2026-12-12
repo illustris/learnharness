@@ -224,17 +224,16 @@
 				let
 					cfg = config.services.learnharness;
 					package = self.packages.${pkgs.system}.learnharness;
-					# Credentials arrive as CREDENTIALS_DIRECTORY/<name>. The launcher reads
-					# the operator keys itself (LH_OPERATOR_KEY_FILES); the two OIDC values
-					# are not *_FILE variables, so a wrapper reads them first.
+					# Expand the systemd credential directory in the wrapper, not Environment=.
 					stateCredential = "lh-oidc-state-key";
 					operatorNames = attrNames cfg.operatorKeyFiles;
-					needsWrapper = cfg.oidcClientSecretFile != null || cfg.oidcStateKeyFile != null;
+					needsWrapper = cfg.oidcClientSecretFile != null || cfg.oidcStateKeyFile != null || operatorNames != [ ];
 					readCredential = name: ''"$(tr -d '[:space:]' < "$CREDENTIALS_DIRECTORY/${name}")"'';
 					wrapper = pkgs.writeShellScript "learnharness-hosted" ''
 						set -eu
 						${optionalString (cfg.oidcClientSecretFile != null) "export LH_OIDC_CLIENT_SECRET=${readCredential "oidc-client-secret"}"}
 						${optionalString (cfg.oidcStateKeyFile != null) "export LH_OIDC_STATE_KEY=${readCredential stateCredential}"}
+						${concatMapStringsSep "\n" (name: "export ${name}=${readCredential name}") operatorNames}
 						exec ${package}/bin/learnharness-server
 					'';
 					execStart = if needsWrapper then wrapper else "${package}/bin/learnharness-server";
@@ -298,7 +297,8 @@
 						};
 
 						operatorKeyFiles = mkOption {
-							type = types.attrsOf (types.either types.path types.str);
+							type = types.addCheck (types.attrsOf (types.either types.path types.str))
+								(files: all (name: builtins.match "[A-Z][A-Z0-9_]{0,63}" name != null) (attrNames files));
 							default = { };
 							example = { OPERATOR_LITELLM_KEY = "/run/keys/litellm"; };
 							description = "Operator inference keys by environment-variable NAME → file. Each becomes a systemd credential the launcher reads.";
@@ -351,7 +351,6 @@
 									"LH_OIDC_CLIENT_ID=${cfg.oidcClientId}"
 								] ++ (optional (cfg.allowedHosts != [ ]) "LH_ALLOWED_HOSTS=${concatStringsSep "," cfg.allowedHosts}")
 									++ (optional (cfg.hostedFolders != null) "LH_HOSTED_FOLDERS=${cfg.hostedFolders}")
-									++ (optional (operatorNames != [ ]) "LH_OPERATOR_KEY_FILES=${concatStringsSep " " (map (name: "${name}=$CREDENTIALS_DIRECTORY/${name}") operatorNames)}")
 									++ (mapAttrsToList (name: value: "${name}=${value}") cfg.environment);
 								LoadCredential = (optional (cfg.oidcClientSecretFile != null) "oidc-client-secret:${cfg.oidcClientSecretFile}")
 									++ (optional (cfg.oidcStateKeyFile != null) "${stateCredential}:${cfg.oidcStateKeyFile}")

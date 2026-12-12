@@ -48,6 +48,8 @@ export type SlotPins = Record<ModelSlotName, (ModelSlot & { model: { provider: s
 
 /** GET /api/models response. */
 export interface ModelCatalogResponse {
+	/** Hosted selection policy, if configured. Never includes endpoint credentials. */
+	allowUserModels?: boolean | "shared-only";
 	models: ModelCatalogEntry[];
 	/** Strong-slot conversation default, or null when no default model is
 	 * configured. A session's explicit model choice resolves separately. */

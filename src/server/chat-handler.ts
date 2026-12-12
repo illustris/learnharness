@@ -33,7 +33,7 @@ import { setFileAccessPolicy } from "../agent/tools/file-access.ts";
 import { fileAccessPolicy } from "./file-access.ts";
 import { collectToolCallIds } from "./pi/call-ids.ts";
 import { providerEventNote } from "../agent/provider-events.ts";
-import { effectiveSettings, stores } from "./stores.ts";
+import { effectiveConversationSpec, effectiveSettings, inferenceSettings, stores } from "./stores.ts";
 import { getPluginAgentContributions, getPluginHost } from "./plugins.ts";
 import { preparePluginQuestionSubmission, reconcilePluginQuestionCompatibility, type QuestionTypeResolver } from "./plugin-questions.ts";
 import { searchAvailable, searchProvider } from "./search.ts";
@@ -47,7 +47,6 @@ import { markUnsynchronizedNativePose, nativePoseError, NativePoseSettlementErro
 import {
 	extractionEnabled,
 	graphToolsEnabled,
-	resolveConversationSpec,
 	resolveRoleSpec,
 } from "../core/settings-resolution.ts";
 import { modelsNotConfigured, providerKeyMissing as providerKeyMissingEnvelope, ROLE_SLOT, type ModelSlotName, type ProviderKeyMissing } from "../core/settings.ts";
@@ -65,7 +64,7 @@ import { readPluginQuestionMessageAnnotation, samePluginQuestionOccurrence, type
 import { composeInstructions } from "../agent/teacher-agent.ts";
 import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight } from "./compaction.ts";
 import { COMPACTION_RESERVE_TOKENS } from "../core/compaction.ts";
-import { catalogContextLimits, refreshConnectionCatalog } from "./model-catalog.ts";
+import { catalogContextLimits, refreshConnectionCatalog, refreshOperatorCatalog } from "./model-catalog.ts";
 import { emit } from "../core/event-bus.ts";
 import { asAgentMessages, type LhMessage } from "../core/native-messages.ts";
 import { QUERY_SESSIONS_TOOL, QUESTION_TOOLS } from "../core/pending.ts";
@@ -170,7 +169,7 @@ const jobRunner = createJobRunner({
 	engineFor: (role) =>
 		resolveEngine(role),
 	prepareEngine: (role) => resolveStageProvider(role) === ANTIGRAVITY_PROVIDER
-		? refreshConnectionCatalog(ANTIGRAVITY_PROVIDER) : undefined,
+		? refreshConnectionCatalog(ANTIGRAVITY_PROVIDER) : refreshOperatorCatalog(),
 	// Key-presence gate (provider-key interlude, 2026-09-25): the runner
 	// reads the resolved engine's provider and asks THIS check (the agent
 	// layer may not read the key store); a missing key refuses the spawn
@@ -191,20 +190,8 @@ export const extraction = createExtractionPipeline({
 	getChunkTokens: () => effectiveSettings().graph.extractionChunkTokens,
 	stageProvider: (role) => resolveStageProvider(role),
 	prepareStages: () => {
-		const providers = [resolveStageProvider("extractor"), resolveStageProvider("auditor")];
-		// Do not contact a catalog when one stage has no configured model.
-		if (providers.some((provider) => !provider)) return undefined;
-		const chatGPT = providers.includes("chatgpt");
-		const native = providers.find((provider) => provider !== "chatgpt" && isSubscriptionProvider(provider));
-		const antigravity = providers.includes(ANTIGRAVITY_PROVIDER);
-		if (!chatGPT && !native && !antigravity) return undefined;
-		// Native subscription IDs share one snapshot transport. Refresh only
-		// the selected transports; AGY has its own on-demand local discovery.
-		return Promise.all([
-			...(chatGPT ? [refreshConnectionCatalog("chatgpt")] : []),
-			...(native ? [refreshConnectionCatalog(native)] : []),
-			...(antigravity ? [refreshConnectionCatalog(ANTIGRAVITY_PROVIDER)] : []),
-		]).then(() => undefined);
+		const preparation = refreshOperatorCatalog();
+		return preparation ? preparation.then(prepareStageSubscriptions) : prepareStageSubscriptions();
 	},
 	// BYOK (owner, 2026-09-22): the extraction stages resolve the chain —
 	// role override → slot → NOTHING — read FRESH per stage call; an empty
@@ -231,23 +218,37 @@ setTurnRunner(async (chatId, input) => {
 	await res.arrayBuffer().catch(() => undefined);
 	return res.status;
 });
-/** The settings-resolved engine for one role — BYOK (owner, 2026-09-22):
- *  the chain (role override → slot → NOTHING) may end empty, and undefined
- *  flows through to the per-need refusal gates (runner/extraction), read
- *  FRESH so a settings PUT between dispatch and spawn lands. */
+/** Resolve subscriptions only once operator discovery has settled. */
+function prepareStageSubscriptions(): Promise<void> | undefined {
+	const providers = [resolveStageProvider("extractor"), resolveStageProvider("auditor")];
+	// Do not contact a catalog when one stage has no configured model.
+	if (providers.some((provider) => !provider)) return undefined;
+	const chatGPT = providers.includes("chatgpt");
+	const native = providers.find((provider) => provider !== "chatgpt" && isSubscriptionProvider(provider));
+	const antigravity = providers.includes(ANTIGRAVITY_PROVIDER);
+	if (!chatGPT && !native && !antigravity) return undefined;
+	// Native subscription IDs share one snapshot transport. Refresh only
+	// the selected transports; AGY has its own on-demand local discovery.
+	return Promise.all([
+		...(chatGPT ? [refreshConnectionCatalog("chatgpt")] : []),
+		...(native ? [refreshConnectionCatalog(native)] : []),
+		...(antigravity ? [refreshConnectionCatalog(ANTIGRAVITY_PROVIDER)] : []),
+	]).then(() => undefined);
+}
+
 function resolveStageProvider(role: ModelRole): string | undefined {
-	return resolveRoleSpec(role, stores.settingsStore.readSettings())?.provider;
+	return resolveRoleSpec(role, inferenceSettings().record)?.provider;
 }
 
 function resolveEngine(role: ModelRole): PiEngine | undefined {
-	const spec = resolveRoleSpec(role, stores.settingsStore.readSettings());
+	const spec = resolveRoleSpec(role, inferenceSettings().record);
 	return spec ? piEngineForSpec(spec, true, undefined, retentionForSlot(ROLE_SLOT[role])) : undefined;
 }
 
 /** Slot policy is independent of model overrides. Read fresh per operation,
  * including parked conversations, background loops and compaction. */
 function retentionForSlot(slot: ModelSlotName) {
-	return () => stores.settingsStore.readSettings()?.models?.[slot]?.cacheRetention;
+	return () => inferenceSettings().record?.models?.[slot]?.cacheRetention;
 }
 
 setJobRespawn((jobId) => void jobRunner.runJob(jobId));
@@ -369,8 +370,10 @@ export async function handleChatInput(
 	// Placement is deliberate: BEFORE beginTurn (no liveness effects), the
 	// write-ahead persist (nothing durable changes), and every downstream
 	// resolution (jobs/extraction gate per-need on their own tiers).
+	const discovery = refreshOperatorCatalog();
+	if (discovery) await discovery;
 	const effective = effectiveSettings();
-	const conversation = resolveConversationSpec(record.settings, effective.models.strong);
+	const conversation = effectiveConversationSpec(record.settings);
 	if (!conversation) {
 		const envelope = modelsNotConfigured(["strong"]);
 		console.info(`[chat ${chatId}] turn refused — ${JSON.stringify(envelope)}`);
@@ -552,7 +555,7 @@ export async function handleChatInput(
 		if (record.createdAt !== capturedSession.createdAt || record.kind !== capturedSession.kind || nativePoseAdmission(record)) return false;
 		try {
 			if (checkModel) {
-				const spec = resolveConversationSpec(record.settings, effectiveSettings().models.strong);
+				const spec = effectiveConversationSpec(record.settings);
 				if (!spec || JSON.stringify(spec) !== capturedConversation) return false;
 				const checked = piEngineForSpec(spec, () => callPurpose.background, lifecycle, retentionForSlot("strong"));
 				if (submissionImagePolicyKey(checked) !== capturedPolicy || checked.level !== conversationEngine.level) return false;
@@ -1106,7 +1109,7 @@ export async function handleChatInput(
 				if (process.env.NODE_ENV !== "test" && !pendingSideBudgetError && (!requestCycle || requestCycle.dispatched))
 					kickCompaction(() => {
 						const fresh = effectiveSettings();
-						const spec = resolveConversationSpec(stores.chatStore.getChat(chatId)?.settings, fresh.models.strong);
+						const spec = effectiveConversationSpec(stores.chatStore.getChat(chatId)?.settings);
 						if (!spec || spec.provider === ANTIGRAVITY_PROVIDER || !connectionBackgroundAllowed(spec.provider)) return null;
 						let kickEngine: PiEngine;
 						try { kickEngine = piEngineForSpec(spec, true, undefined, retentionForSlot("strong")); } catch { return null; }

@@ -16,7 +16,7 @@
  * with live legacy Deepgram key presence.
  */
 
-import { readSettingsSnapshot, fileAccessConfigurationError, hostedMode, keyValue, modelSelectionManaged, withUser } from "@/src/server";
+import { readSettingsSnapshot, fileAccessConfigurationError, hostedMode, keyValue, loadOperatorModels, withUser } from "@/src/server";
 import { selectedDictationEngine } from "@/src/core";
 
 export const dynamic = "force-dynamic";
@@ -30,16 +30,14 @@ async function GET_handler() {
 	const dictationEngine = dictationRoutingValid
 		? selectedDictationEngine(settings?.dictation?.engine, Boolean(keyValue("DEEPGRAM_API_KEY")?.trim()))
 		: undefined;
-	// Deployment facts the dialog needs (both are static for the process, never
-	// part of the user's record): hosted mode hides the learner-folder editor,
-	// and an operator policy with allowUserModels:false disables model selection.
-	const managed = modelSelectionManaged();
+	const selection = loadOperatorModels()?.allowUserModels ?? true;
 	return Response.json({
 		settings,
 		dictationEngine,
 		...(fileAccessError ? { fileAccessError } : {}),
 		...(hostedMode() ? { fileAccessManaged: true } : {}),
-		...(managed ? { modelSelectionManaged: true } : {}),
+		...(selection === false ? { modelSelectionManaged: true } : {}),
+		...(selection !== true ? { sharedProvidersOnly: true } : {}),
 	}, { headers: { "Cache-Control": "no-store" } });
 }
 

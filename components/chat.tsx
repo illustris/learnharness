@@ -277,6 +277,7 @@ export function ChatFromSeed({ seedJson, ...props }: Omit<ComponentProps<typeof 
  */
 export function Chat({
 	chatId,
+	createdAt,
 	title,
 	initialMessages,
 	initialJobs,
@@ -289,6 +290,7 @@ export function Chat({
 	...archive
 }: ArchivePresentation & {
 	chatId: string;
+	createdAt?: string;
 	title: string;
 	initialMessages: LhMessage[];
 	/** Dispatch status from disk for the first paint, before the live feed. */
@@ -331,7 +333,7 @@ export function Chat({
 		send, continueIfOwed, steer, steerQueue, submitAnswer, dismissQuestion, dismissProblem, questionDraft, questionImageDraft, saveQuestionDraft,
 		status, evaluating, error, stop, clearError, resumeStream, setReattachSettled,
 		archiveHold, archiveResuming, archiveError, importedMessageIds, resumeArchive, verifiedMount, refreshRecord, refresh, compacting, setCompacting, inputBlocked, openingAllowed,
-	} = useChatSession({ chatId, initialMessages, initialError, initiallyInFlight, initiallyCompacting, selectedModel, ...archive });
+	} = useChatSession({ chatId, createdAt, initialMessages, initialError, initiallyInFlight, initiallyCompacting, selectedModel, ...archive });
 	const importedIds = useMemo(() => new Set(importedMessageIds), [importedMessageIds]);
 	const paused = !!archiveHold || archiveResuming;
 	const blocked = paused || refresh !== "ready" || compacting;

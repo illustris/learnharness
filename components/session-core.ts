@@ -13,6 +13,7 @@
  * ready | submitted | streaming | error.
  */
 
+import { SIGN_IN_REQUIRED, sessionFailure } from "./session-auth.ts";
 import type { AgentEvent } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import {
@@ -60,6 +61,8 @@ export interface PluginProblemAvailability { problemId: string; status: "availab
 export interface PluginProblemDraft { submission: PluginProblemSubmissionState; thinking: string }
 export interface PluginQuestionAvailability { questionId: string; status: "available" | "unavailable" }
 export interface SessionRecordSnapshot extends ArchivePresentation {
+	id?: string;
+	createdAt?: string;
 	title?: string;
 	compacting?: boolean;
 	pluginProblemAvailability?: PluginProblemAvailability;
@@ -121,9 +124,11 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 	});
 }
 
-async function turnInFlight(model: SessionModel): Promise<boolean | null> {
+async function turnInFlight(model: SessionModel): Promise<boolean | null | Response> {
 	try {
 		const res = await model.fetch(`/api/jobs?chatId=${encodeURIComponent(model.chatId)}`);
+		// A refused poll must not keep retrying a submission across sign-in.
+		if (res.status === 401) return res;
 		if (!res.ok) return null;
 		return ((await res.json()) as { turnInFlight?: boolean }).turnInFlight === true;
 	} catch {
@@ -305,6 +310,7 @@ export function visibleQueuedSteers(
 export interface SessionModelOptions extends SessionModelDeps, ArchivePresentation {
 	initiallyCompacting?: boolean;
 	chatId: string;
+	createdAt?: string;
 	initialMessages: LhMessage[];
 	/** Retained, memory-only server failure when reopening a session. */
 	initialError?: string;
@@ -317,6 +323,8 @@ export interface SessionModelOptions extends SessionModelDeps, ArchivePresentati
 
 export class SessionModel {
 	readonly chatId: string;
+	private readonly createdAt?: string;
+	private signInRequired = false;
 	/** Injectable fetch (tests); defaults to the global. */
 	fetch: typeof globalThis.fetch;
 	/** Steers sent but not yet drained (the queued indicator's truth). */
@@ -398,6 +406,7 @@ export class SessionModel {
 
 	constructor(opts: SessionModelOptions) {
 		this.chatId = opts.chatId;
+		this.createdAt = opts.createdAt;
 		this.base = copyImmutableData(opts.initialMessages);
 		this.compacting = !!opts.initiallyCompacting;
 		this.adoptArchive(opts);
@@ -505,7 +514,48 @@ export class SessionModel {
 
 	/** A notification fences even callbacks already awaiting dictation or a plugin. */
 	inputBlocked(ticket = this.refreshTicket): boolean {
-		return ticket !== this.refreshTicket || !!this.archive.archiveHold || !!this.resumingHold || this.refresh !== "ready" || this.compacting;
+		return this.signInRequired || ticket !== this.refreshTicket || !!this.archive.archiveHold || !!this.resumingHold || this.refresh !== "ready" || this.compacting;
+	}
+
+	/** Keep the lesson mounted, including editors and any captured submission.
+	 * Invalidate pending work, not the POST: its acceptance may be unknown. */
+	requireSignIn(): void {
+		this.signInRequired = true;
+		this.automaticContinuationBlocked = true;
+		this.refreshRevision++;
+		this.refreshTicket = ++this.canonicalIssued;
+		this.invalidateCanonicalReads();
+		this.onChange?.();
+	}
+
+	/** The account was verified by the shell. Read back this exact chat before
+	 * unlocking it. Never replay an answer or start inference on this path. */
+	async recoverSignIn(signal: AbortSignal): Promise<boolean> {
+		if (!this.signInRequired) return true;
+		if (this.statusValue === "submitted" || this.statusValue === "streaming" || this.reconciliationTask || this.resumingHold) return false;
+		const connection = this.connectionGeneration;
+		const record = await this.readRecord({ signal, adoption: "none", isCurrent: () => this.connectionGeneration === connection }).catch(() => undefined);
+		if (!record || signal.aborted || connection !== this.connectionGeneration || record.id !== this.chatId || typeof record.turnInFlight !== "boolean" ||
+			(this.createdAt !== undefined && this.createdAt !== record.createdAt)) return false;
+		const before = pendingQuestionOf(this.base), after = pendingQuestionOf(record.messages);
+		if (before && after && before.key === after.key && (before.messageId !== after.messageId || before.contentIndex !== after.contentIndex ||
+			before.tool !== after.tool || !sameDetails(before.input, after.input))) return false;
+		const plugin = pendingPluginQuestionOf(this.base), nextPlugin = pendingPluginQuestionOf(record.messages);
+		if (plugin && nextPlugin && samePluginQuestionOccurrence(plugin.occurrence, nextPlugin.occurrence) && !sameDetails(plugin, nextPlugin)) return false;
+		const problem = activeProblemOf(this.base), nextProblem = activeProblemOf(record.messages);
+		if (problem && nextProblem && problem.toolCallId === nextProblem.toolCallId &&
+			(!sameDetails(activeProblemOccurrenceOf(this.base), activeProblemOccurrenceOf(record.messages)) || !sameDetails(problem, nextProblem))) return false;
+		this.signInRequired = false;
+		this.refresh = "ready";
+		this.reconciliationValue = "ready";
+		this.serverRunning = record.turnInFlight;
+		this.compacting = !!record.compacting;
+		this.verifiedMount = true;
+		this.automaticContinuationBlocked = true;
+		if (this.errorValue?.message === SIGN_IN_REQUIRED) this.errorValue = null;
+		this.setMessages(record.messages, record.turnError, record.pluginQuestionAvailability, record.pluginProblemAvailability, record);
+		this.setStatus("ready");
+		return true;
 	}
 
 	setCompacting(running: boolean): void {
@@ -533,6 +583,7 @@ export class SessionModel {
 	 * A later adopted canonical GET also satisfies this refresh. */
 	async refreshRecord(): Promise<SessionRecordSnapshot | undefined> {
 		this.refreshRevision++;
+		if (this.signInRequired) return;
 		if (this.statusValue === "submitted" || this.statusValue === "streaming") return;
 		// Resume owns the post-release GET. A racing notification may still
 		// adopt newer truth, but cannot invalidate that GET merely by arriving.
@@ -558,7 +609,7 @@ export class SessionModel {
 	}
 
 	async resumeArchive(holdId: string): Promise<void> {
-		if (this.archive.archiveHold?.id !== holdId || this.resumingHold || this.compacting || this.refresh !== "ready" ||
+		if (this.signInRequired || this.archive.archiveHold?.id !== holdId || this.resumingHold || this.compacting || this.refresh !== "ready" ||
 			this.statusValue === "submitted" || this.statusValue === "streaming") return;
 		const connection = this.connectionGeneration, epoch = this.canonicalEpoch;
 		const tail = this.continuationTail();
@@ -624,7 +675,7 @@ export class SessionModel {
 		const compactionRevision = this.compactionRevision;
 		const response = await this.fetchView(`/api/chats/${encodeURIComponent(this.chatId)}`, options.signal, options.recoveringDrop === true);
 		if (!response.ok) {
-			const detail = await response.text();
+			const detail = await sessionFailure(response);
 			if (options.tolerateHttpFailure) return undefined;
 			throw new Error(detail || "Could not sync the saved session.");
 		}
@@ -634,6 +685,7 @@ export class SessionModel {
 		const record = JSON.parse(text) as SessionRecordSnapshot;
 		if (!Array.isArray(record.messages)) throw new Error("Could not sync the saved session.");
 		if (epoch !== this.canonicalEpoch || ticket < this.refreshTicket || ticket < this.canonicalAcknowledged || options.signal?.aborted || options.isCurrent?.() === false) return undefined;
+		if (this.signInRequired && options.adoption !== "none") return undefined;
 		const mode = options.adoption ?? "replace";
 		// Returning undefined also prevents callers from certifying a deferred
 		// append/replace as applied canonical authority. No stale snapshot is queued.
@@ -673,6 +725,7 @@ export class SessionModel {
 
 	/** Read-only canonical adoption: never sends a replacement teacher turn. */
 	async reconcile(): Promise<boolean> {
+		if (this.signInRequired) return false;
 		if (this.reconciliationTask && this.reconciliationOwner === this.consumeAbort && this.reconciliationConnectionGeneration === this.connectionGeneration) return this.reconciliationTask;
 		this.reconciliationValue = "syncing";
 		this.readyRef = false;
@@ -772,8 +825,10 @@ export class SessionModel {
 			if (revision !== this.refreshRevision || signal?.aborted || waited >= this.waitMaxMs) return response;
 			await delay(this.pollMs, signal);
 			waited += this.pollMs;
-			if (signal?.aborted) return response;
-			if ((await turnInFlight(this)) !== false) continue;
+			if (signal?.aborted || revision !== this.refreshRevision) return response;
+			const running = await turnInFlight(this);
+			if (running instanceof Response) return running;
+			if (running !== false) continue;
 			if (revision !== this.refreshRevision || this.inputBlocked()) return response;
 			response = await post(); // may 409 again → loop
 		}
@@ -971,7 +1026,7 @@ export class SessionModel {
 	private async fetchView(url: string, signal: AbortSignal | undefined, recoveringDrop: boolean): Promise<Response> {
 		try {
 			const res = await this.fetch(url, { signal });
-			if (recoveringDrop && !res.ok) throw new Error((await res.text()) || STREAM_DROPPED);
+			if (recoveringDrop && !res.ok) throw new Error((await sessionFailure(res)) || STREAM_DROPPED);
 			return res;
 		} catch (err) {
 			if (recoveringDrop && !signal?.aborted) throw new StreamReadError(err);
@@ -1041,7 +1096,7 @@ export class SessionModel {
 			}
 			const res = await this.fetchView(`/api/chats/${encodeURIComponent(this.chatId)}/stream`, controller.signal, !allowRecovery);
 			if (this.consumeAbort !== controller) return;
-			if (!res.ok) throw new Error((await res.text()) || "Failed to attach to the running turn.");
+			if (!res.ok) throw new Error((await sessionFailure(res)) || "Failed to attach to the running turn.");
 			await this.consumeStream(res, controller, allowRecovery);
 		} catch (err) {
 			if (this.consumeAbort !== controller || controller.signal.aborted) return; // intentionally cancelled
@@ -1116,7 +1171,8 @@ export class SessionModel {
 		if (recovering && input.type === "answer") {
 			try {
 				const record = await this.readRecord({ signal: controller.signal, allowInFlight: true, isCurrent: () => this.consumeAbort === controller });
-				if (this.consumeAbort !== controller || !record) return refused();
+				if (this.consumeAbort !== controller) return refused();
+				if (!record) { this.setStatus("error"); return refused(); }
 				if (this.inputBlocked()) { this.setStatus("ready"); return refused(); }
 				// No verified record/liveness: retain the draft and never guess
 				// whether a lost acknowledgement meant the input was accepted.
@@ -1209,7 +1265,7 @@ export class SessionModel {
 				// Keep model/key refusal envelopes verbatim: the page's refusal
 				// flow parses them. Retry's 400s are ordinary user-facing
 				// guidance, so show their error text without JSON syntax.
-				let message = (await res.text()) || `The send failed (${res.status}).`;
+				let message = (await sessionFailure(res)) || `The send failed (${res.status}).`;
 				if (res.status === 412 && this.consumeAbort === controller) {
 					let refusal: { code?: string } | null = null;
 					try { refusal = JSON.parse(message); } catch { /* Keep the original refusal. */ }
@@ -1334,7 +1390,7 @@ export class SessionModel {
 			dropSteer();
 			settleDelivery();
 			if (res.status === 412) { await this.refreshRecord(); return false; }
-			this.setError((await res.text()) || `The steer failed (${res.status}).`);
+			this.setError((await sessionFailure(res)) || `The steer failed (${res.status}).`);
 		} catch (err) {
 			dropSteer(); settleDelivery();
 			this.setError((err as Error).message);

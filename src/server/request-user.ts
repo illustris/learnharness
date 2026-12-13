@@ -17,7 +17,8 @@ import { headers } from "next/headers";
 import { currentUser, LOCAL_USER, runAs, type RequestUser } from "../core/user-context.ts";
 import { apiRequestRefusal } from "./desktop-access.ts";
 import { hostedConfig, hostedMode } from "./hosted-config.ts";
-import { OidcUnavailableError, sessionClaims, type SessionClaims } from "./oidc.ts";
+import { OidcUnavailableError, type SessionClaims } from "./oidc.ts";
+import { currentWorkspaceBinding, sessionClaims } from "./hosted-sessions.ts";
 
 export { currentUser, runAs, type RequestUser } from "../core/user-context.ts";
 
@@ -115,7 +116,7 @@ export async function sessionResponse(): Promise<Response> {
 	const user = currentUser();
 	if (!user) return Response.json({ error: NOT_SIGNED_IN }, { status: 401, headers: { "Cache-Control": "no-store" } });
 	return Response.json(
-		{ user: { sub: user.sub, email: user.email, name: user.name } },
+		{ user: { sub: user.sub, email: user.email, name: user.name }, workspace: currentWorkspaceBinding() },
 		{ headers: { "Cache-Control": "no-store" } },
 	);
 }
@@ -136,7 +137,7 @@ export async function hostedRouteUser(request: Request): Promise<RequestUser | R
 		claims = await sessionClaims(request, config);
 	} catch (cause) {
 		if (cause instanceof OidcUnavailableError) {
-			console.error("[auth] identity provider unreachable:", cause.cause);
+			console.error("[auth] identity provider unavailable");
 			return new Response("Sign-in is temporarily unavailable. Try again shortly.", { status: 503, headers: { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8" } });
 		}
 		throw cause;

@@ -17,10 +17,12 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import type { ArchivePresentation, LhMessage, QuestionAnswerData } from "@/src/core";
 import { SessionModel, type SessionState } from "@/components/session-core";
+import { useNotifyHub } from "./server-events.tsx";
 
 export interface UseChatSessionOptions extends ArchivePresentation {
 	initiallyCompacting?: boolean;
 	chatId: string;
+	createdAt?: string;
 	/** The native record seed (server-rendered page or a full sync). */
 	initialMessages: LhMessage[];
 	/** Transient settlement failure retained by the server, not the transcript. */
@@ -40,6 +42,11 @@ export function useChatSession(options: UseChatSessionOptions) {
 		modelRef.current = new SessionModel(options);
 	}
 	const model = modelRef.current;
+	const hub = useNotifyHub();
+	useEffect(() => hub?.onSignInRequired({
+		pause: () => model.requireSignIn(),
+		recover: signal => model.recoverSignIn(signal),
+	}), [hub, model]);
 	// The render VERSION — bumped by every model change, so the state memo
 	// below recomputes exactly when the model actually changed. (Using the
 	// reducer's dispatch as the memo dep was a freeze bug: dispatch is

@@ -29,17 +29,22 @@ the process throws rather than serving anyone without a gate.
 
 Create an OIDC client with the Authorization Code + PKCE flow and **one** redirect
 URI: `https://<app-host>/api/auth/callback`. The app accepts only that exact
-path. Session length is the provider's **ID-token lifetime** — there is no
-refresh flow, so an expired token means signing in again. Configure the
-client's ID-token lifespan accordingly.
+path. Leave refresh tokens enabled for this client. When the ID token expires,
+LearnHarness uses the provider's refresh grant before handling the original
+request, including answer submissions. Concurrent requests share one renewal.
+You don't need to extend the ID-token lifetime or request offline access. Without a refresh
+grant, signing in again is required when the ID token expires.
 
 ## How a request is gated
 
-`proxy.ts` is the single choke point for every page and every `/api` route.
+`proxy.ts` gates pages and API requests. The streamed plugin document route
+applies the same checks in its handler so the upload body stays intact.
 
 1. The three auth routes (`/api/auth/login`, `/callback`, `/logout`) are public.
-2. Every other request must carry a verified session cookie (`lh_session`, which
-   *is* the provider's ID token, checked against the provider's JWKS).
+2. Every other request must carry a verified session cookie (`lh_session`). For
+   renewable sessions this is an opaque browser-session handle. The server
+   keeps the tokens in memory. Without a refresh grant the cookie holds the
+   provider's ID token, verified against its JWKS.
 3. An anonymous `/api` request gets `401 {"error":"Not signed in"}`; an anonymous
    page request is redirected to the login route, remembering where it was going.
 4. A signed-in request is handed to the handler with the user's identity in
@@ -48,14 +53,15 @@ client's ID-token lifespan accordingly.
 
 Two failure modes are kept strictly apart:
 
-- an **invalid or expired** token means *signed out*;
+- an **invalid session** or **rejected refresh grant** means *signed out*;
 - an **unreachable** identity provider means `503`, never "signed out" — an
   outage must not appear to every user as being logged out.
 
-The browser installs one `fetch` interceptor and watches the event stream; a
-gate `401` sends it to the login route, and it returns to the page it was on.
-A dropped event stream is *probed* rather than assumed to mean expiry, so a
-server restart or a transient failure never signs anybody out.
+If the session cannot be renewed, keep the lesson tab open. Sign in with the
+same account in the new tab, then return to the lesson. LearnHarness checks
+the saved chat before enabling input. If the question still needs an answer,
+review the draft and submit it yourself. Signing in never resends it. Drafts
+stay in the original tab; closing or reloading it can lose unsaved work.
 
 ## What each user owns
 
@@ -165,7 +171,8 @@ These are deliberate owner decisions, stated plainly rather than hidden:
   user's root is created `0700` so no other OS user can enter it; files inside
   keep the process umask (typically `644`). The app does not defend against the
   service account's own user reading the data directory.
-- **No refresh flow.** Session length is the ID-token lifetime.
+- **Renewable sign-ins are process-local.** Restarting the server requires
+  signing in again. The provider's session limits still apply.
 
 ## Verification
 
@@ -179,7 +186,8 @@ These are deliberate owner decisions, stated plainly rather than hidden:
 | Learner-file isolation and the operator folders | `tests/file-tool-isolation.test.ts` |
 | The operator policy: schema, validation, slot composition | `tests/operator-models.test.ts` |
 | Operator models end to end: 403 on managed selection, effective slots, the catalog | `tests/operator-model-selection.test.ts` |
-| The complete sign-in and sign-out journey against a real local OIDC provider (PKCE, JWKS, logout) | `tests/hosted-e2e.test.ts` |
+| Provider login, renewal on submission, rotation, expiry and logout | `tests/hosted-e2e.test.ts` |
+| Answer drafts and reconciliation after sign-in | `tests/session-core.test.ts` |
 
 Desktop and plain-dev behavior is pinned by the pre-existing suite
 (`tests/browser-api-access.test.ts`, `tests/desktop-api.test.ts`), which must

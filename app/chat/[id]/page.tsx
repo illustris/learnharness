@@ -30,6 +30,7 @@ export default withUserPage(async function ChatPage({
 		<ChatFromSeed
 			key={chat.id}
 			chatId={chat.id}
+			createdAt={chat.createdAt}
 			title={chat.title}
 			kind={chat.kind ?? "teach"}
 			seedJson={seedJson}

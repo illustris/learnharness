@@ -49,7 +49,7 @@ export async function discover(config: HostedConfig, fetchImpl: typeof fetch = f
 			if (!response.ok) throw new Error(`OIDC discovery at ${config.issuer} answered ${response.status}`);
 			const body = (await response.json()) as Partial<OidcDiscovery>;
 			if (body.issuer !== config.issuer) throw new Error(`OIDC discovery for ${config.issuer} reports issuer ${body.issuer}`);
-			if (!body.authorization_endpoint || !body.token_endpoint || !body.jwks_uri) throw new Error(`OIDC discovery for ${config.issuer} is incomplete`);
+			if (!body.authorization_endpoint || !body.token_endpoint || !body.jwks_uri) throw new Error("OIDC discovery is incomplete");
 			return body as OidcDiscovery;
 		})();
 		cache.set(config.issuer, pending);
@@ -91,6 +91,8 @@ export class OidcUnavailableError extends Error {
  *  this login rather than any earlier one for the same client. */
 export interface MintChecks {
 	nonce: string;
+	/** A renewed ID token may omit nonce but must not change it. */
+	renewal?: boolean;
 }
 
 /** The claims of a session token, or undefined when it is invalid, expired,
@@ -100,7 +102,9 @@ export interface MintChecks {
 export async function verifySessionToken(config: HostedConfig, token: string, discovery: Promise<OidcDiscovery> = discover(config), mint?: MintChecks): Promise<SessionClaims | undefined> {
 	// Outside the verification try: a failed discovery is an OUTAGE, never
 	// a verdict on the token.
-	const d = await discovery;
+	let d: OidcDiscovery;
+	try { d = await discovery; }
+	catch { throw new OidcUnavailableError("OIDC discovery unavailable", undefined); }
 	let payload: JWTPayload;
 	try {
 		({ payload } = await jwtVerify(token, jwks(d), { issuer: config.issuer, audience: config.clientId, clockTolerance: 5, requiredClaims: ["sub", "exp"] }));
@@ -115,9 +119,9 @@ export async function verifySessionToken(config: HostedConfig, token: string, di
 	const sub = payload.sub;
 	if (typeof sub !== "string" || !sub) return undefined;
 	if (mint) {
-		// Constant-time: a mismatching nonce must be indistinguishable from a
-		// matching one to an observer timing the callback.
-		if (typeof payload.nonce !== "string" || !equalStates(payload.nonce, mint.nonce)) return undefined;
+		if (!mint.renewal || payload.nonce !== undefined) {
+			if (typeof payload.nonce !== "string" || !equalStates(payload.nonce, mint.nonce)) return undefined;
+		}
 		// The authorized party: when present it must be this client (a token
 		// minted for another client in the same realm is not ours to accept).
 		if (payload.azp !== undefined && payload.azp !== config.clientId) return undefined;
@@ -128,24 +132,6 @@ export async function verifySessionToken(config: HostedConfig, token: string, di
 		email: typeof payload.email === "string" ? payload.email : undefined,
 		name: typeof payload.name === "string" ? payload.name : undefined,
 	};
-}
-
-type SessionVerifier = (token: string) => Promise<SessionClaims | undefined>;
-
-let verifier: SessionVerifier | undefined;
-
-/** Test seam: replace signature verification. Production always verifies. */
-export function setSessionVerifierForTests(replacement: SessionVerifier | undefined): void {
-	verifier = replacement;
-}
-
-/** The signed-in user a request's session cookie names, or undefined. Reads
- *  the fixed cookie and verifies it; rethrows identity-provider outages. */
-export async function sessionClaims(request: Request, config: HostedConfig): Promise<SessionClaims | undefined> {
-	const token = readCookie(request, config.cookieName);
-	if (!token) return undefined;
-	if (verifier) return verifier(token);
-	return verifySessionToken(config, token);
 }
 
 export function readCookie(request: Request, name: string): string | undefined {

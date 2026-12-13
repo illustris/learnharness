@@ -3,7 +3,8 @@ import { apiRequestRefusal } from "./src/server/desktop-access.ts";
 import { hostedConfig } from "./src/server/hosted-config.ts";
 import { NOT_SIGNED_IN, USER_HEADERS } from "./src/server/request-user.ts";
 import type { HostedConfig } from "./src/server/hosted-config.ts";
-import { OidcUnavailableError, sessionClaims } from "./src/server/oidc.ts";
+import { OidcUnavailableError } from "./src/server/oidc.ts";
+import { sessionClaims } from "./src/server/hosted-sessions.ts";
 
 /** THE REQUEST GATE. Two modes, decided per request:
  *
@@ -50,12 +51,14 @@ function unauthorized(request: NextRequest, path: string): NextResponse {
 async function hostedGate(request: NextRequest, config: HostedConfig): Promise<NextResponse> {
 	const path = request.nextUrl.pathname;
 	if (path in PUBLIC_PATHS) return NextResponse.next();
+	const refusal = apiRequestRefusal(request);
+	if (refusal) return NextResponse.json({ error: refusal }, { status: 403, headers: noStore });
 	let claims;
 	try {
 		claims = await sessionClaims(request, config);
 	} catch (error) {
 		if (error instanceof OidcUnavailableError) {
-			console.error("[auth] identity provider unreachable:", error.cause);
+			console.error("[auth] identity provider unavailable");
 			return new NextResponse("Sign-in is temporarily unavailable. Try again shortly.", { status: 503, headers: { ...noStore, "Content-Type": "text/plain; charset=utf-8" } });
 		}
 		throw error;

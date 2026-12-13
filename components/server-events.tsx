@@ -24,7 +24,8 @@
  * React glue is an adapter seam like lh:turn-state (untested by
  * precedent, components/session.ts).
  */
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { checkWorkspace, signedOutBody, workspaceRequest } from "./session-auth";
 import { IMPORT_SETTINGS_SECTIONS, SERVER_EVENT_TYPES, type ImportSettingsSection, type ServerEventType, type ServerEvents } from "@/src/core";
 import { notifySettingsSaved } from "./settings-signal";
 
@@ -45,8 +46,9 @@ export interface NotifySource {
 	onError?(cb: () => void): void;
 }
 
-export function openEventsChannel(): NotifySource {
-	const es = new EventSource("/api/events");
+export function openEventsChannel(workspace?: string): NotifySource {
+	// EventSource cannot set the workspace header on reconnect.
+	const es = new EventSource(workspace ? `/api/events?workspace=${encodeURIComponent(workspace)}` : "/api/events");
 	return {
 		close: () => es.close(),
 		onOpen: (cb) => {
@@ -63,42 +65,28 @@ export function openEventsChannel(): NotifySource {
 
 // ── session expiry (hosted mode) ────────────────────────────────────────────
 
-/** Fired (on window) when the server reports the session is gone. ONE
- *  listener — the provider's — turns it into a trip to the login route.
- *  Dispatched by the fetch guard below and by the SSE probe. */
+/** Both fetch and the event stream can pause the current lesson. */
 export const SESSION_EXPIRED_EVENT = "lh:unauthenticated";
-
-/** The gate's fixed 401 body (proxy.ts). Matched, not just the status, so a
- *  route's own domain 401 (a provider rejecting a key) is never mistaken
- *  for "you are signed out". */
-const NOT_SIGNED_IN = "Not signed in";
 
 /** Is this response the gate's "no session" verdict? Reads a CLONE — the
  *  caller's response body stays untouched and readable. */
 export async function isSignedOutResponse(response: Response): Promise<boolean> {
 	if (response.status !== 401) return false;
 	try {
-		const body = (await response.clone().json()) as { error?: unknown };
-		return body?.error === NOT_SIGNED_IN;
+		return signedOutBody(response.status, await response.clone().text());
 	} catch {
 		return false;
 	}
 }
 
-/** Where a signed-out user is sent: the login route, remembering the
- *  current path so sign-in lands them back where they were. */
+/** The return path belongs to the separate sign-in tab. */
 export function sessionExpiredLocation(pathname: string): string {
 	return `/api/auth/login?returnTo=${encodeURIComponent(pathname || "/")}`;
 }
 
-/** True while the guard has announced expiry, so a burst of 401s produces
- *  ONE navigation. */
-export interface SessionGuard {
-	readonly redirecting: boolean;
-}
-
 export interface SessionGuardHandle {
-	readonly guard: SessionGuard;
+	/** Ignore late responses from before the successful sign-in. */
+	reset(): void;
 	/** Resolves once every response the guard has seen so far has been
 	 *  inspected — the signal that an announcement would already have fired. */
 	readonly inspected: Promise<void>;
@@ -110,9 +98,10 @@ export interface SessionGuardHandle {
  *  call sites). Wraps window.fetch: a gate 401 announces session expiry,
  *  every other response — including other 401s — is returned untouched
  *  (the original promise, so abort/streaming semantics are preserved). */
-export function installSessionGuard(target: Window, fetchImpl: typeof fetch = target.fetch.bind(target)): SessionGuardHandle {
+export function installSessionGuard(target: Window, fetchImpl: typeof fetch = target.fetch.bind(target), workspace?: string): SessionGuardHandle {
 	const original = target.fetch;
 	let announced = false;
+	let generation = 0;
 	// Inspections in flight; `inspected` awaits a snapshot of this set.
 	const pending = new Set<Promise<void>>();
 	const announce = () => {
@@ -121,9 +110,12 @@ export function installSessionGuard(target: Window, fetchImpl: typeof fetch = ta
 		target.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
 	};
 	const wrapped: typeof fetch = (input, init) => {
-		const result = fetchImpl(input, init);
+		const revision = generation;
+		const request = workspace ? workspaceRequest(input, init, target.location.origin, workspace) : init;
+		const result = fetchImpl(input, request);
+		if (workspace && request === init) return result;
 		const inspection = result.then(async (response) => {
-			if (await isSignedOutResponse(response)) announce();
+			if (await isSignedOutResponse(response) && revision === generation) announce();
 		}, () => undefined).then(() => {
 			pending.delete(inspection);
 		});
@@ -132,7 +124,7 @@ export function installSessionGuard(target: Window, fetchImpl: typeof fetch = ta
 	};
 	target.fetch = wrapped;
 	return {
-		guard: { get redirecting() { return announced; } },
+		reset() { generation++; announced = false; },
 		get inspected() {
 			// Snapshot the CURRENT inspection set: resolves once everything
 			// issued before this read has been inspected.
@@ -140,6 +132,7 @@ export function installSessionGuard(target: Window, fetchImpl: typeof fetch = ta
 		},
 		// Restore only if WE are still installed — never clobber a later wrapper's.
 		uninstall: () => {
+			generation++;
 			if (target.fetch === wrapped) target.fetch = original;
 		},
 	};
@@ -158,6 +151,11 @@ export async function probeSession(fetchImpl: typeof fetch = fetch): Promise<"si
 	}
 }
 
+interface LessonRecovery {
+	pause(): void;
+	recover(signal: AbortSignal): Promise<boolean>;
+}
+
 /** The per-window fan-out: typed subscriptions over one source. Listener
  *  errors are isolated per the bus's law (one bad consumer never breaks
  *  the window), and dispatch iterates a snapshot (an unsubscribe during
@@ -165,6 +163,8 @@ export async function probeSession(fetchImpl: typeof fetch = fetch): Promise<"si
 export function createNotifyHub() {
 	const byType = new Map<string, Set<(data: never) => void>>();
 	const resyncs = new Set<(change: Resync) => void>();
+	const lessons = new Set<LessonRecovery>();
+	let paused = false;
 	let opened = false;
 	let revision = new AbortController();
 	function resync(reason: Resync["reason"], sections: Resync["sections"] = IMPORT_SETTINGS_SECTIONS) {
@@ -177,6 +177,24 @@ export function createNotifyHub() {
 		}
 	}
 	return {
+		onSignInRequired(lesson: LessonRecovery) {
+			lessons.add(lesson);
+			if (paused) lesson.pause();
+			return () => { lessons.delete(lesson); };
+		},
+		pause() {
+			if (paused) return;
+			paused = true;
+			for (const lesson of lessons) lesson.pause();
+		},
+		async recover(signal: AbortSignal) {
+			for (const lesson of lessons) {
+				if (!await lesson.recover(signal)) return false;
+			}
+			if (signal.aborted) return false;
+			paused = false;
+			return true;
+		},
 		subscribe<K extends ServerEventType>(type: K, cb: (payload: ServerEvents[K]) => void) {
 			const set = byType.get(type) ?? new Set<(data: never) => void>();
 			byType.set(type, set);
@@ -248,39 +266,65 @@ const EventsContext = createContext<ReturnType<typeof createNotifyHub> | null>(n
 /** Transport adapters may also be mounted in isolation with an injected bridge. */
 export function useNotifyHub() { return useContext(EventsContext); }
 
-export function ServerEventsProvider({ children, connect }: { children: ReactNode; connect?: () => NotifySource }) {
+type RecoveryResult = "signed-out" | "different" | "unavailable" | "unsynced" | "confirmed";
+type Recovery = () => Promise<RecoveryResult>;
+const RecoveryContext = createContext<Recovery | null>(null);
+export function useSessionRecovery() { return useContext(RecoveryContext); }
+
+export function ServerEventsProvider({ children, connect, workspace }: { children: ReactNode; connect?: () => NotifySource; workspace?: string }) {
 	const hub = useMemo(() => createNotifyHub(), []);
+	const [recovery, setRecovery] = useState<Recovery | null>(null);
+	// Install before the children's mount reads. The original fetch is used
+	// only to check which account signed in, never for reading a lesson.
+	useLayoutEffect(() => {
+		if (!workspace) return;
+		const original = window.fetch.bind(window);
+		const guard = installSessionGuard(window, original, workspace);
+		const lifetime = new AbortController();
+		const onExpired = () => {
+			hub.pause();
+			setRecovery(() => check);
+		};
+		const check = async (): Promise<RecoveryResult> => {
+			const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(20_000)]);
+			const account = await checkWorkspace(original, workspace, signal);
+			if (account !== "confirmed") return account;
+			if (!await hub.recover(signal)) return "unsynced";
+			guard.reset();
+			setRecovery(null);
+			return "confirmed";
+		};
+		window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+		return () => {
+			lifetime.abort();
+			window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+			guard.uninstall();
+		};
+	}, [hub, workspace]);
 	useEffect(() => {
-		// Hosted mode: a dropped channel may mean the session expired. Probe
-		// rather than assume — EventSource also errors while reconnecting and
-		// during a server restart, and neither should sign anybody out.
-		let probing = false;
+		// A 401 permanently closes EventSource. Recreate it after recovery;
+		// its open event refreshes subscribers without replaying any writes.
+		if (recovery) return;
+		let probing = false, closed = false;
 		const onChannelError = () => {
-			if (probing) return;
+			if (!workspace || probing) return;
 			probing = true;
 			void probeSession().then((state) => {
 				probing = false;
-				if (state === "signed-out") window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+				if (!closed && state === "signed-out") window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
 			});
 		};
 		const stopSettings = hub.onResync(({ sections }) => {
 			for (const section of sections) notifySettingsSaved(section);
 		});
-		const disconnect = wireSource((connect ?? openEventsChannel)(), hub, onChannelError);
-		// One interceptor per window: fetch 401s and the probe share this event.
-		const sessionGuard = installSessionGuard(window);
-		const onExpired = () => {
-			window.location.assign(sessionExpiredLocation(window.location.pathname));
-		};
-		window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+		const disconnect = wireSource(connect ? connect() : openEventsChannel(workspace), hub, onChannelError);
 		return () => {
+			closed = true;
 			disconnect();
 			stopSettings();
-			window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
-			sessionGuard.uninstall();
 		};
-	}, [hub, connect]);
-	return <EventsContext.Provider value={hub}>{children}<ImportNotice /></EventsContext.Provider>;
+	}, [hub, connect, workspace, recovery]);
+	return <EventsContext.Provider value={hub}><RecoveryContext.Provider value={recovery}>{children}</RecoveryContext.Provider><ImportNotice /></EventsContext.Provider>;
 }
 
 function ImportNotice() {

@@ -4,9 +4,9 @@
  * SETTINGS_FILE, via the SettingsStore port). Non-secret by construction —
  * secrets live in auth.json / .env.local and never enter this record.
  *
- *   GET → 200 {settings} (the sanitized delta record — absent keys mean
- *         "factory default", never guessed server-side) or 200
- *         {settings: null} on first boot.
+ *   GET → 200 {settings} (the sanitized delta record, null on first boot).
+ *         Deployment defaults are returned separately so saving an unrelated
+ *         preference cannot turn a default into an explicit choice.
  *
  * Section writes go through PUT /api/settings/[section]; the chat defaults
  * also remain writable via the legacy /api/settings/defaults alias.
@@ -16,7 +16,7 @@
  * with live legacy Deepgram key presence.
  */
 
-import { readSettingsSnapshot, fileAccessConfigurationError, hostedMode, keyValue, loadOperatorModels, withUser } from "@/src/server";
+import { readSettingsSnapshot, fileAccessConfigurationError, freeRecallByDefault, hostedMode, keyValue, loadOperatorModels, withUser } from "@/src/server";
 import { selectedDictationEngine } from "@/src/core";
 
 export const dynamic = "force-dynamic";
@@ -36,6 +36,7 @@ async function GET_handler() {
 		dictationEngine,
 		...(fileAccessError ? { fileAccessError } : {}),
 		...(hostedMode() ? { fileAccessManaged: true } : {}),
+		...(freeRecallByDefault() ? { freeRecallByDefault: true } : {}),
 		...(selection === false ? { modelSelectionManaged: true } : {}),
 		...(selection !== true ? { sharedProvidersOnly: true } : {}),
 	}, { headers: { "Cache-Control": "no-store" } });

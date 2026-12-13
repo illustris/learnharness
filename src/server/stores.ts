@@ -18,6 +18,7 @@ import { piModels } from "../agent/models.ts";
 import { syncCustomProvider } from "./custom-provider.ts";
 import { applyOperatorModels, permittedOverride } from "../core/operator-models.ts";
 import { loadOperatorModels, operatorKeyPresent } from "./operator-models.ts";
+import { hostedMode } from "./hosted-config.ts";
 import { configureWorkerRequestAdmission } from "../agent/worker-request-admission.ts";
 // Hosted mode: per-user provider keys. Importing this wires the agent
 // layer's per-user pi-ai collections to each user's auth.json (and never to
@@ -58,8 +59,12 @@ export function effectiveConversationSpec(settings?: ChatSettings) {
 	return resolveConversationSpec(chat, resolveSlot(record?.models?.strong));
 }
 
+export function freeRecallByDefault(): boolean {
+	return process.env.LH_DEFAULT_QUIZZING?.trim() === "free" && hostedMode();
+}
+
 export function effectiveSettings(): EffectiveSettings {
-	return resolveSettings(inferenceSettings().record);
+	return resolveSettings(inferenceSettings().record, freeRecallByDefault());
 }
 
 // Runtime policy is supplied at the composition root, never imported by agents.

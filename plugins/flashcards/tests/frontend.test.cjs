@@ -982,6 +982,35 @@ test('settings parse minutes/hours, retain failed drafts and use acknowledged va
   } finally { h.dispose(); }
 });
 
+test('fixed policy keeps the cheap slot selected and rejects edits even from stale picker callbacks', async () => {
+  const pending = deferred();
+  const h = await setup(h => {
+    h.state.settings.modelOverride = { provider: 'test', id: 'dormant' };
+    h.state.settings.thinkingOverride = 'high';
+    h.overrides['get-catalog'] = () => pending.promise;
+  });
+  try {
+    h.mountSettings(); await flush();
+    const toggle = settingsRow(h, 'followCheapSlot');
+    const model = picker(h, 'model'), thinking = picker(h, 'thinking');
+    assert.ok(toggle.disabled && model.props.disabled && thinking.props.disabled);
+    pending.resolve({ ...h.catalog, allowUserModels: false }); await flush();
+    assertModelRows(h, true);
+    const managed = settingsRow(h, 'followCheapSlot');
+    assert.ok(managed.disabled && managed.value);
+    assert.match(managed.description, /managed by your administrator/);
+    assert.deepEqual(model.props.value, h.catalog.slots.cheap.model);
+    assert.equal(thinking.props.value, 'low');
+    await toggle.onChange(false); await model.props.onChange({ provider: 'test', id: 'other' });
+    await thinking.props.onChange('medium');
+    assert.deepEqual(savedSettings(h), []);
+    await settingsRow(h, 'dayStart').onChange(7);
+    assert.equal(h.state.settings.modelOverride.id, 'dormant');
+    assert.equal(h.state.settings.thinkingOverride, 'high');
+    assertModelRows(h, true);
+  } finally { h.dispose(); }
+});
+
 test('Follow cheap slot has its own toggle row; OFF pins current slot atomically and ON clears both overrides', async () => {
   const h = await setup();
   try {
@@ -1108,9 +1137,8 @@ test('OFF without a cheap model is a local draft; selecting a model persists it 
   } finally { h.dispose(); }
 });
 
-test('OFF draft survives a late catalog without auto-saving, including after a failed attempt to turn following back ON', async () => {
-  const pending = deferred();
-  const h = await setup(h => { h.overrides['get-catalog'] = () => pending.promise; });
+test('OFF draft survives a failed attempt to turn following back ON without a configured slot', async () => {
+  const h = await setup(h => { h.catalog.slots = {}; });
   try {
     h.mountSettings(); await flush();
     await settingsRow(h, 'followCheapSlot').onChange(false);
@@ -1119,11 +1147,9 @@ test('OFF draft survives a late catalog without auto-saving, including after a f
     await Promise.resolve(settingsRow(h, 'followCheapSlot').onChange(true)).catch(() => {});
     assert.ok(h.settings.textContent.includes('Cannot clear overrides'));
     assert.equal(settingsRow(h, 'followCheapSlot').value, false); assertModelRows(h, false);
-    const model = { provider: 'test', id: 'late-cheap' };
-    pending.resolve({ slots: { cheap: { model, thinkingLevel: 'low' } } }); await flush();
-    assert.equal(savedSettings(h).length, 1, 'catalog arrival must not trigger a second save');
-    assert.equal(settingsRow(h, 'followCheapSlot').value, false); assertModelRows(h, false);
-    assert.deepEqual(picker(h, 'model').props.value, model); assert.equal(picker(h, 'thinking').props.disabled, false);
+    assert.equal(savedSettings(h).length, 1);
+    assert.equal(picker(h, 'model').props.value, undefined);
+    assert.equal(picker(h, 'thinking').props.disabled, true);
     assert.equal(h.state.settings.modelOverride, null);
     delete h.overrides['save-settings'];
     await settingsRow(h, 'followCheapSlot').onChange(true);

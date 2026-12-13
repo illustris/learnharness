@@ -226,18 +226,28 @@ function activate(ctx) {
 
   async function resolveModel(settings) {
     const catalog = await ctx.inference.catalog(); alive();
-    const pin = settings.modelOverride ? { model: settings.modelOverride } : catalog.slots?.cheap;
+    // Preflight, confirmation and retries all resolve the current operator slot.
+    const managed = catalog.allowUserModels === false;
+    const pin = !managed && settings.modelOverride ? { model: settings.modelOverride } : catalog.slots?.cheap;
+    if (managed && !pin?.model) fail('The administrator has not configured the cheap model slot.');
     if (!pin?.model) fail('Configure the cheap model slot or choose a Flashcards model override.');
     const entry = catalog.models.find(m => m.provider === pin.model.provider && m.id === pin.model.id);
     if (!entry) fail('The selected model is unavailable. Choose a configured model.');
-    const thinkingLevel = settings.thinkingOverride ?? pin.thinkingLevel;
+    const thinkingLevel = managed ? pin.thinkingLevel : settings.thinkingOverride ?? pin.thinkingLevel;
     if (thinkingLevel && !entry.supportedLevels.includes(thinkingLevel)) fail('The selected thinking level is not supported by this model.');
     return { spec: { ...pin.model, ...(thinkingLevel ? { thinkingLevel } : {}) }, entry };
   }
   function register(name, handler) { ctx.handle(name, (input = {}) => { alive(); if (!input || typeof input !== 'object' || Array.isArray(input)) fail('Invalid operation input.'); return handler(input); }); }
   register('get-state', view);
   register('get-catalog', () => ctx.inference.catalog());
-  register('save-settings', patch => { change(s => { s.settings = validateSettings(patch, s.settings); }); return view(); });
+  register('save-settings', async patch => {
+    if (Object.hasOwn(patch, 'modelOverride') || Object.hasOwn(patch, 'thinkingOverride')) {
+      const catalog = await ctx.inference.catalog();
+      if (catalog.allowUserModels === false) fail('Model selection is managed by your administrator.');
+    }
+    change(s => { s.settings = validateSettings(patch, s.settings); });
+    return view();
+  });
   register('create-deck', ({ name }) => { change(s => s.decks.push({ id: randomUUID(), name: requiredText(name, 'Deck name').trim(), newLimit: 20, propositionIds: [] })); return view(); });
   function createManualCard(input, newTarget) {
     const requestId = requiredText(input.requestId, 'Request ID');

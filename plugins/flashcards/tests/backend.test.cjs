@@ -34,7 +34,7 @@ function workerService() {
       const prior = [...tasks.values()].find(task => task.requestId === options.requestId);
       if (prior) return structuredClone(prior);
       starts++;
-      const task = { id: randomUUID(), workerId, requestId: options.requestId, input: structuredClone(options.input), status: 'running', turns: 0, activity: 'waiting' };
+      const task = { id: randomUUID(), workerId, requestId: options.requestId, model: structuredClone(options.model), input: structuredClone(options.input), status: 'running', turns: 0, activity: 'waiting' };
       tasks.set(task.id, task);
       return structuredClone(task);
     },
@@ -614,6 +614,44 @@ test('legacy graph records lacking origin or batch kind retain progress, graph a
   assert.equal(h.state().propositions.find(p => p.origin === 'file').archived, false);
   assert.equal(h.state().propositions.find(p => p.id === 'p1').archived, true);
   assert.deepEqual(h.disk().propositions.p1.schedule, legacy.propositions.p1.schedule);
+});
+
+test('fixed policy uses the cheap slot for graph, file and retry workers without overwriting dormant choices', async t => {
+  const h = harness(t);
+  const saved = { modelOverride: { provider: 'mock', id: 'strong' }, thinkingOverride: 'low' };
+  h.catalog.models.push({ ...h.catalog.models[0], id: 'strong', name: 'Mock strong' });
+  h.catalog.allowUserModels = 'shared-only';
+  await h.call('save-settings', saved);
+  const old = await h.call('preflight', { propositionIds: ['p1'] });
+  assert.equal(old.modelLabel, 'Mock strong');
+  h.catalog.allowUserModels = false;
+  await assert.rejects(h.call('start-generation', { preflightId: old.id, requestId: randomUUID() }), /model changed/);
+  assert.equal(h.workers.starts, 0);
+  const before = h.disk();
+  for (const patch of [{ modelOverride: null }, { thinkingOverride: 'off' }, { ...saved, dayStart: 2 }]) {
+    await assert.rejects(h.call('save-settings', patch), /managed by your administrator/);
+    assert.deepEqual(h.disk(), before);
+  }
+  const reads = h.catalogReads;
+  await h.call('save-settings', { dayStart: 7 });
+  assert.equal(h.catalogReads, reads, 'study settings do not need inference connectivity');
+  const expected = { provider: 'mock', id: 'cheap', thinkingLevel: 'off' };
+  const [task] = await h.start(['p1']);
+  assert.deepEqual(task.model, expected);
+  await h.complete(task, result(cards('p1', 'Cue')));
+  const { tasks, batch } = await h.startFile(fileInput());
+  assert.deepEqual(tasks[0].model, expected);
+  await h.complete(tasks[0], null, 'failed');
+  const retry = await h.call('preflight-file-retry', { batchId: batch.id });
+  await h.call('start-generation', { preflightId: retry.id, requestId: randomUUID() }); await flush();
+  const last = h.workers.service.list().at(-1);
+  assert.deepEqual(last.model, expected);
+  await h.complete(last, null, 'cancelled');
+  assert.deepEqual(h.disk().settings, { ...before.settings, dayStart: 7 });
+  delete h.catalog.slots.cheap;
+  await assert.rejects(h.call('preflight', { propositionIds: ['p1'] }), /administrator/);
+  h.catalog.allowUserModels = true;
+  assert.equal((await h.call('preflight', { propositionIds: ['p1'] })).modelLabel, 'Mock strong');
 });
 
 test('clearing overrides follows cheap configuration and unrelated generation settings do not stale reviews', async t => {

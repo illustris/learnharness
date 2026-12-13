@@ -13,6 +13,7 @@ import { checkAntigravityStatus, refreshRemoteModelCatalog, useModelCatalog } fr
 import { notifySettingsSaved } from "../components/settings-signal.ts";
 import { useModelSetup, savedSlotsConfigured, selectedModelUnavailable, strongKeyless, openModelPicker } from "../components/setup-cta.tsx";
 import { StatsBar } from "../components/stats-bar.tsx";
+import { PluginModelPicker, PluginThinkingPicker, type PickerCommand } from "../components/plugin-model-picker.tsx";
 import type { ModelCatalogEntry, ModelCatalogHttpResponse, ModelsSettings } from "../src/core/index.ts";
 
 const dom = parseHTML("<html><body></body></html>");
@@ -500,4 +501,41 @@ test("OpenCode's saved shared credential names both Pi providers without changin
 	assert.equal(providerKeyLabel("OPENCODE_API_KEY", [...providers].reverse()), "OpenCode (Zen / Go)");
 	assert.equal(providerKeyLabel("FIXTURE_KEY", [provider]), "Fixture");
 	assert.equal(classifyKeys([{ id: "OPENCODE_API_KEY", info: null, present: true, masked: "…fake", source: "file", shadowedByEnv: false }], providers).addable.length, 0);
+});
+
+test("plugin controls close on a fixed policy and block both clicks and composer shortcuts until unlocked", async () => {
+	installFetch();
+	const shared = { ...catalog(), allowUserModels: "shared-only" as const };
+	await warm(shared);
+	const model = { provider: a.provider, id: a.id };
+	const modelCommand = React.createRef<PickerCommand>();
+	const thinkingCommand = React.createRef<PickerCommand>();
+	const edits: string[] = [];
+	await render(<><Reader />
+		<PluginModelPicker commandRef={modelCommand} value={model} onChange={v => { edits.push(v.id); }} />
+		<PluginThinkingPicker commandRef={thinkingCommand} model={model} value="off" onChange={v => { edits.push(v); }} />
+	</>);
+	await answer(1, shared);
+	const modelButton = document.querySelector<HTMLButtonElement>("[data-plugin-model-picker] button")!;
+	const thinkingButton = document.querySelector<HTMLButtonElement>("[data-plugin-thinking-picker] button")!;
+	await act(async () => thinkingCommand.current!.invoke());
+	assert.deepEqual(edits, ["low"]);
+	await act(async () => modelCommand.current!.invoke());
+	assert.ok(element("plugin-model-menu"));
+	await answer(2, { ...shared, allowUserModels: false });
+	assert.equal(document.querySelector('[data-testid="plugin-model-menu"]'), null);
+	for (const button of [modelButton, thinkingButton]) {
+		assert.ok(button.disabled);
+		assert.match(button.title, /managed by your administrator/);
+		await act(async () => button.click());
+	}
+	await act(async () => { modelCommand.current!.invoke(); thinkingCommand.current!.invoke(); });
+	assert.deepEqual(edits, ["low"]);
+	assert.equal(requests.length, 3);
+	assert.equal(document.querySelector('[data-testid="plugin-model-menu"], [data-testid="plugin-thinking-menu"]'), null);
+	await act(async () => notifySettingsSaved("keys"));
+	assert.ok(modelButton.disabled && thinkingButton.disabled, "no edits while policy is unresolved");
+	await answer(3, catalog());
+	assert.ok(!modelButton.disabled && !thinkingButton.disabled);
+	assert.equal(document.querySelector('[data-testid="plugin-model-menu"]'), null, "the old menu stays closed");
 });

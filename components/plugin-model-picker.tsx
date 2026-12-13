@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { PluginModelPickerProps, PluginThinkingPickerProps } from "@/src/core";
+import { MODEL_SELECTION_MANAGED, type PluginModelPickerProps, type PluginThinkingPickerProps } from "@/src/core";
 import { useModelCatalog } from "@/components/model-catalog";
 import { ModelPickerPill } from "@/components/model-picker-pill";
 import { ModelMenuList, ThinkingMenuList } from "@/components/settings/model-menu";
@@ -36,8 +36,10 @@ export function usePluginMenuDismiss(open: boolean, root: RefObject<HTMLElement 
 	}, [open, root, close, interactions]);
 }
 
-export function PluginModelPicker({ value, onChange, disabled, onError, commandRef }: PluginModelPickerProps & Extra) {
+export function PluginModelPicker({ value, onChange, disabled: unavailable, onError, commandRef }: PluginModelPickerProps & Extra) {
 	const { catalog, refresh } = useModelCatalog();
+	const managed = catalog?.allowUserModels === false;
+	const disabled = unavailable || !catalog || managed;
 	const root = useRef<HTMLDivElement>(null);
 	const [open, setOpen] = useState(false);
 	const [error, setError] = useState<string>();
@@ -45,13 +47,15 @@ export function PluginModelPicker({ value, onChange, disabled, onError, commandR
 	const interactions = useInteractionLayers();
 	const invoke = () => { if (!disabled && isInputShortcutScopeEligible(root.current, interactions)) { setOpen(true); refresh(); } };
 	usePluginMenuDismiss(open, root, close);
+	useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
 	useEffect(() => {
 		if (commandRef) commandRef.current = { invoke };
 		const off = root.current ? claimPluginInputFocus(root.current, { cycleModel: invoke }) : undefined;
 		return () => { off?.(); if (commandRef) commandRef.current = null; };
 	});
 	return <div ref={root} className="relative inline-flex" data-plugin-model-picker="">
-		<ModelPickerPill disabled={disabled} aria-label="Model selector" aria-expanded={open} onClick={() => { if (open) close(); else invoke(); }}>
+		<ModelPickerPill disabled={disabled} title={managed ? MODEL_SELECTION_MANAGED : undefined}
+			aria-label="Model selector" aria-expanded={open && !disabled} onClick={() => { if (open) close(); else invoke(); }}>
 			{value ? prettyModel(value.id) : "—"}
 		</ModelPickerPill>
 		{open && !disabled && <MenuShell anchorRef={root} preferredSide="up" testid="plugin-model-menu" onClose={() => { close(); return "closed"; }} menuClass="flex w-[22rem] flex-col rounded-xl border bg-card p-2 text-xs shadow-xl">
@@ -66,8 +70,10 @@ export function PluginModelPicker({ value, onChange, disabled, onError, commandR
 	</div>;
 }
 
-export function PluginThinkingPicker({ model, value, onChange, disabled, onError, commandRef }: PluginThinkingPickerProps & Extra) {
+export function PluginThinkingPicker({ model, value, onChange, disabled: unavailable, onError, commandRef }: PluginThinkingPickerProps & Extra) {
 	const { catalog } = useModelCatalog();
+	const managed = catalog?.allowUserModels === false;
+	const disabled = unavailable || !model || !catalog || managed;
 	const levels = catalog?.models.find((entry) => entry.id === model?.id && entry.provider === model?.provider)?.supportedLevels ?? [];
 	const root = useRef<HTMLDivElement>(null);
 	const [open, setOpen] = useState(false);
@@ -86,13 +92,15 @@ export function PluginThinkingPicker({ model, value, onChange, disabled, onError
 		if (next !== undefined) pick(next);
 	};
 	usePluginMenuDismiss(open, root, close);
+	useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
 	useEffect(() => {
 		if (commandRef) commandRef.current = { invoke: cycle };
 		const off = root.current ? claimPluginInputFocus(root.current, { cycleThinking: cycle }) : undefined;
 		return () => { off?.(); if (commandRef) commandRef.current = null; };
 	});
 	return <div ref={root} className="relative inline-flex" data-plugin-thinking-picker="">
-		<ModelPickerPill disabled={disabled || !model} aria-label="Thinking" aria-expanded={open} onClick={() => setOpen(!open)}>
+		<ModelPickerPill disabled={disabled} title={managed ? MODEL_SELECTION_MANAGED : undefined}
+			aria-label="Thinking" aria-expanded={open && !disabled} onClick={() => setOpen(!open)}>
 			{value === undefined ? "—" : THINKING_LABEL[value] ?? value}
 		</ModelPickerPill>
 		{open && !disabled && <MenuShell anchorRef={root} preferredSide="up" testid="plugin-thinking-menu" onClose={() => { close(); return "closed"; }} menuClass="flex w-44 flex-col gap-0.5 rounded-xl border bg-card p-2 text-xs shadow-xl">

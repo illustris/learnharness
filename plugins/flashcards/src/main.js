@@ -360,6 +360,7 @@ export function activate(ctx) {
     error.setAttribute('role', 'alert'); root.append(fields, modelArea, error); container.append(root);
     let initialized = false, rows, followRows, modelPicker, thinkingPicker, modelPickers, modelRow, thinkingRow, catalog = null;
     let overrideDraft = false, modelBusy = false;
+    const modelLocked = () => !catalog || catalog.allowUserModels === false;
     const followingCheap = settings => !overrideDraft && !settings.modelOverride && settings.thinkingOverride == null;
     const showError = cause => { if (!signal.aborted) error.textContent = message(cause); };
     const save = async patch => {
@@ -377,27 +378,34 @@ export function activate(ctx) {
       ];
     };
     const changeModels = async patch => {
-      if (modelBusy || signal.aborted) return;
+      if (modelLocked() || modelBusy || signal.aborted) return;
       modelBusy = true; updateModels(snapshot.settings);
       try { await save(patch); if (!signal.aborted) overrideDraft = false; }
       finally { modelBusy = false; if (!signal.aborted) updateModels(snapshot.settings); }
     };
-    const followCheapRow = settings => ({ key: 'followCheapSlot', label: 'Model', description: 'Follow cheap slot', type: 'toggle', value: followingCheap(settings), disabled: modelBusy,
+    const followCheapRow = settings => ({
+      key: 'followCheapSlot', label: 'Model', type: 'toggle',
+      description: catalog?.allowUserModels === false ? 'Follow cheap slot. Model selection is managed by your administrator.' : 'Follow cheap slot',
+      value: catalog?.allowUserModels === false || followingCheap(settings), disabled: modelLocked() || modelBusy,
       onChange: async follow => {
-        if (modelBusy || signal.aborted) return;
+        if (modelLocked() || modelBusy || signal.aborted) return;
         if (follow) await changeModels({ modelOverride: null, thinkingOverride: null });
         else if (catalog?.slots?.cheap?.model) await changeModels({ modelOverride: catalog.slots.cheap.model, thinkingOverride: catalog.slots.cheap.thinkingLevel ?? null });
         else { overrideDraft = true; updateModels(snapshot.settings); }
       },
     });
     const updateModels = settings => {
-      const following = followingCheap(settings), model = settings.modelOverride || catalog?.slots?.cheap?.model || undefined;
+      const managed = catalog?.allowUserModels === false;
+      const following = managed || followingCheap(settings);
+      const model = following ? catalog?.slots?.cheap?.model : settings.modelOverride || catalog?.slots?.cheap?.model;
+      const thinking = following ? catalog?.slots?.cheap?.thinkingLevel : settings.thinkingOverride ?? (settings.modelOverride ? undefined : catalog?.slots?.cheap?.thinkingLevel);
       followRows?.update({ rows: [followCheapRow(settings)] });
       if (modelPickers) modelPickers.hidden = following;
       if (modelRow) modelRow.hidden = following;
       if (thinkingRow) thinkingRow.hidden = following;
-      modelPicker?.update({ value: model, disabled: following || modelBusy });
-      thinkingPicker?.update({ model, value: settings.thinkingOverride ?? (settings.modelOverride ? undefined : catalog?.slots?.cheap?.thinkingLevel), disabled: following || modelBusy || !model });
+      const disabled = modelLocked() || following || modelBusy;
+      modelPicker?.update({ value: model, disabled });
+      thinkingPicker?.update({ model, value: thinking, disabled: disabled || !model });
     };
     observe((state, loadError) => {
       if (signal.aborted) return; if (loadError) { showError(loadError); return; }

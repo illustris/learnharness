@@ -130,6 +130,8 @@ user). It is re-read on every use, so an edit applies without a restart.
     slots fill gaps in their settings.
   - `false`: pin the three operator slots, including thinking levels. Existing
     session, role and user choices are ignored. Model changes return `403`.
+    Plugin model and thinking pickers are disabled. Flashcards generation
+    follows the cheap slot, retaining saved overrides for use if unlocked.
   - `"shared-only"`: let users pick only from operator endpoints. Personal
     providers are excluded. Saved selections outside the allowed catalog fall
     back to the appropriate shared slot without rewriting the record.

@@ -11,6 +11,8 @@
  * user, exactly as before; in hosted mode that is a wiring bug and throws.
  */
 
+import { ensureRecovered } from './learning-archives/recovery.ts';
+import { waitForArchiveCut, withWorkspaceUse, WorkspaceError } from '../core/workspace-use.ts';
 import { headers } from "next/headers";
 import { currentUser, LOCAL_USER, runAs, type RequestUser } from "../core/user-context.ts";
 import { apiRequestRefusal } from "./desktop-access.ts";
@@ -77,8 +79,21 @@ type WrappedRouteHandler<Ctx> = (request?: Request, context?: Ctx) => Promise<Re
 
 /** Enter the request's user scope for one route handler. Applied
  *  mechanically to every route; inert outside hosted mode. */
-export function withUser<Ctx = unknown>(handler: RouteHandler<Ctx>): WrappedRouteHandler<Ctx> {
-	return async (request, context) => runAs(await requestUser(), () => handler(request as Request, context as Ctx));
+type Admission = { archive?: boolean; sessionAuth?: boolean };
+async function admitted(request: Request | undefined, fn: () => Response | Promise<Response>, options: Admission = {}) {
+	if (options.sessionAuth) return fn();
+	try {
+		await ensureRecovered();
+		if (options.archive) return await fn();
+		if (!request || request.method === 'GET' || request.method === 'HEAD') await waitForArchiveCut();
+		return await withWorkspaceUse(fn);
+	} catch (error) {
+		if (!(error instanceof WorkspaceError)) throw error;
+		return Response.json({ code: error.code, error: error.message }, { status: error.status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
+	}
+}
+export function withUser<Ctx = unknown>(handler: RouteHandler<Ctx>, options?: Admission): WrappedRouteHandler<Ctx> {
+	return async (request, context) => runAs(await requestUser(), () => admitted(request, () => handler(request as Request, context as Ctx), options));
 }
 
 type PageComponent<Props> = (props: Props) => Promise<React.ReactNode> | React.ReactNode;
@@ -87,7 +102,11 @@ type PageComponent<Props> = (props: Props) => Promise<React.ReactNode> | React.R
  *  own async context — the proxy's scope is not visible here — so the user
  *  is re-read from the headers the proxy set. */
 export function withUserPage<Props>(page: PageComponent<Props>): PageComponent<Props> {
-	return async (props) => runAs(await requestUser(), () => page(props));
+	return async (props) => runAs(await requestUser(), async () => {
+		await ensureRecovered();
+		await waitForArchiveCut();
+		return withWorkspaceUse(() => page(props));
+	});
 }
 
 /** GET /api/auth/session: who the browser is signed in as (the sidebar's
@@ -137,6 +156,6 @@ export function withRoutedUser<Ctx = unknown>(handler: RouteHandler<Ctx>): Route
 	return async (request, context) => {
 		const user = await hostedRouteUser(request);
 		if (user instanceof Response) return user;
-		return runAs(user, () => handler(request, context as Ctx));
+		return runAs(user, () => admitted(request, () => handler(request, context as Ctx)));
 	};
 }

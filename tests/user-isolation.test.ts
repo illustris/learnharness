@@ -128,6 +128,28 @@ describe("chat store isolation", () => {
 });
 
 describe("turn liveness isolation", () => {
+	it("a refused replay parks only that owner's wakes and stays parked while a new turn prepares", async () => {
+		const turns = await import("../src/server/turn-runs.ts");
+		const id = "same-lesson";
+		as(U1, () => {
+			turns.requireForegroundTurn(id);
+			turns.rememberTurnFailure(id, "Replay refused");
+		});
+		as(U2, () => {
+			assert.equal(turns.turnRequiresForeground(id), false);
+			assert.equal(turns.turnFailure(id), undefined);
+			turns.clearForegroundTurnRequirement(id);
+		});
+		as(U1, () => {
+			assert.equal(turns.turnFailure(id), "Replay refused");
+			assert.equal(liveness.beginTurn(id), true);
+			assert.equal(turns.turnFailure(id), undefined);
+			assert.equal(turns.turnRequiresForeground(id), true);
+			turns.clearForegroundTurnRequirement(id);
+			assert.equal(turns.turnRequiresForeground(id), false);
+			liveness.endTurn(id);
+		});
+	});
 	it("a running turn of u1's is not running for u2", () => {
 		const begun = as(U1, () => liveness.beginTurn("c1"));
 		assert.equal(begun, true);

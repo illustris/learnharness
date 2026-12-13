@@ -20,6 +20,7 @@ import { OPENING_PROMPT_FAILURE } from "@/components/opening-prompt";
 import { SessionStarter } from "@/components/start-session";
 import type { CaptureClipboardSubmission } from "./plugin-submission-adapters";
 import type { ChatSettings, GraphSnapshot } from "@/src/core";
+import { useNotifyHub, useServerResync } from "./server-events";
 
 /** The draft's pick set (owner round 10): the SAME shape the home pick
  *  bar lifts — resolved nodes as the learner SAW them at pick time. */
@@ -270,7 +271,7 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 	const [startError, setStartError] = useState(false);
 	// THE PICK BAR (owner round 10): the draft's lifted pick set + the
 	// snapshot the standalone chain-table picker reads. Lazy — the graph
-	// is fetched on FIRST open only, then reused.
+	// is fetched on first open, then reused until a workspace resync.
 	const [picks, setPicks] = useState<DraftPick[]>([]);
 	const picksRef = useRef<DraftPick[]>([]);
 	const applyPicks = (next: DraftPick[]) => {
@@ -279,21 +280,35 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 	};
 	const [pickerOpen, setPickerOpen] = useState(false);
 	const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(null);
-	const openPicker = () => {
-		if (snapshot) {
-			setPickerOpen(true);
-			return;
-		}
-		void fetch("/api/graph")
-			.then((r) => r.json() as Promise<GraphSnapshot>)
-			.then((snap) => {
-				setSnapshot(snap);
-				setPickerOpen(true);
-			})
-			.catch(() => {
-				/* an unreachable graph leaves the draft usable — pickless */
-			});
+	const pickerRequest = useRef<AbortController | null>(null);
+	const hub = useNotifyHub();
+	const pickerRevision = useRef<AbortSignal | undefined>(undefined);
+	const opening = useRef(false);
+	const readPicker = async () => {
+		pickerRequest.current?.abort();
+		const request = new AbortController();
+		const revision = hub?.revision();
+		pickerRequest.current = request;
+		try {
+			const response = await fetch("/api/graph", { signal: request.signal, cache: "no-store" });
+			if (!response.ok) return;
+			const data = await response.json() as GraphSnapshot;
+			if (request.signal.aborted || revision?.aborted) return;
+			pickerRevision.current = revision;
+			setSnapshot(data);
+			if (opening.current) setPickerOpen(true);
+		} catch { /* keep the draft usable without the picker */ }
+		finally { if (pickerRequest.current === request) opening.current = false; }
 	};
+	const openPicker = () => {
+		if (snapshot && !pickerRevision.current?.aborted) setPickerOpen(true);
+		else { opening.current = true; void readPicker(); }
+	};
+	useServerResync(() => {
+		if (pickerOpen || opening.current) void readPicker();
+		else { pickerRequest.current?.abort(); setSnapshot(null); }
+	});
+	useEffect(() => () => pickerRequest.current?.abort(), []);
 
 	// First-run gate (model-slots wave, owner 2026-09-20): the send
 	// INTERCEPTS into the setup flow while unconfigured — no defaults for

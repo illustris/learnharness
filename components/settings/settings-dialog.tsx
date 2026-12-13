@@ -50,10 +50,12 @@ import {
 import { useAppearance } from "./appearance.tsx";
 import { SettingsSection } from "./controls.tsx";
 import { UpdateSettings } from "./update-settings.tsx";
+import { LearningDataSection } from "./learning-data-section.tsx";
 import { AgentSection, composePromptSwitch } from "./agent-section.tsx";
 import type { ModelsSettings } from "@/src/core";
 import { MENU_CLOSE_EVENT, MENU_OPEN_EVENT } from "@/components/menu-shell";
 import { notifySettingsSaved } from "@/components/settings-signal";
+import { useNotifyHub, useServerResync } from "@/components/server-events";
 import { KeysSection } from "./keys-section.tsx";
 import { Hint } from "@/components/ui/hint";
 import { AppearanceSection, GraphSection, StartExpandedSwitches } from "./appearance-section.tsx";
@@ -202,11 +204,15 @@ export function SettingsDialogBody({
 	const inheritedWriteOrder = useContext(WriteOrderContext);
 	const standaloneWriteOrder = useRef(newWriteOrder());
 	const writeOrder = inheritedWriteOrder ?? standaloneWriteOrder;
+	const hub = useNotifyHub();
+	const [revision, setRevision] = useState(() => hub?.revision());
+	const readRequest = useRef<AbortController | null>(null);
 	const { snapshot } = usePlugins();
 	const [record, setRecord] = useState<UserSettings | null | undefined>(
 		undefined,
 	);
 	const [error, setError] = useState<string | null>(null);
+	const [refreshFailed, setRefreshFailed] = useState(false);
 	const [fileAccessError, setFileAccessError] = useState<string | null>(null);
 	/** Hosted mode: the operator owns file access; the editor is hidden. */
 	const [fileAccessManaged, setFileAccessManaged] = useState(false);
@@ -286,23 +292,28 @@ export function SettingsDialogBody({
 		return () => { authority.listeners.delete(apply); };
 	}, [writeOrder]);
 
-	// Fetch once per dialog mount. 200 {settings: null} is FIRST BOOT.
-	// A GET started before a newer acknowledged save cannot roll it back.
-	useEffect(() => {
+	// Reconcile in place: replacing the dialog would discard native input
+	// buffers and any open prompt editor. Keep the last view on a failed GET.
+	const readSettings = useCallback(() => {
+		readRequest.current?.abort();
+		const request = new AbortController();
+		readRequest.current = request;
+		const atRead = hub?.revision();
 		const authority = writeOrder.current;
 		const acknowledgedAtRead = authority.acknowledged;
-		let alive = true;
 		const applyLoaded = (loaded: UserSettings | null, fileAccessError: string | null = null) => {
-			if (!alive) return;
+			if (request.signal.aborted || atRead?.aborted) return;
+			setRefreshFailed(!loaded && authority.acknowledged === acknowledgedAtRead);
+			if (loaded) setRevision(atRead);
 			const unchanged = authority.acknowledged === acknowledgedAtRead;
 			if (unchanged && loaded) {
 				authority.record = loaded;
 				authority.fileAccessError = fileAccessError;
 			}
-			setRecord(unchanged ? loaded : authority.record ?? loaded);
-			setFileAccessError(unchanged ? fileAccessError : authority.fileAccessError ?? null);
+			setRecord(previous => unchanged ? loaded ?? previous ?? null : authority.record ?? loaded);
+			if (loaded || !unchanged) setFileAccessError(unchanged ? fileAccessError : authority.fileAccessError ?? null);
 		};
-		fetch("/api/settings")
+		fetch("/api/settings", { signal: request.signal, cache: "no-store" })
 			.then((r) =>
 				r.ok ? r.json() : Promise.reject(new Error(`status ${r.status}`)),
 			)
@@ -315,14 +326,20 @@ export function SettingsDialogBody({
 			}) => {
 				// A static fact about the deployment (hosted mode), not part of the
 				// record's write ordering — set directly, never raced.
-				if (alive && body.fileAccessManaged) setFileAccessManaged(true);
-				if (alive && body.sharedProvidersOnly) setSharedProvidersOnly(true);
-				if (alive) setFreeRecallByDefault(body.freeRecallByDefault === true);
+				if (request.signal.aborted || atRead?.aborted) return;
+				if (!("settings" in body)) throw new Error("Missing settings record");
+				if (body.fileAccessManaged) setFileAccessManaged(true);
+				if (body.sharedProvidersOnly) setSharedProvidersOnly(true);
+				setFreeRecallByDefault(body.freeRecallByDefault === true);
 				applyLoaded(body.settings ?? { version: CURRENT_SETTINGS_VERSION }, body.fileAccessError ?? null);
 			})
 			.catch(() => applyLoaded(null));
-		return () => { alive = false; };
-	}, [writeOrder]);
+	}, [hub, writeOrder]);
+	useEffect(() => {
+		readSettings();
+		return () => readRequest.current?.abort();
+	}, [readSettings]);
+	useServerResync(readSettings);
 
 	/** ONE writer for the whole dialog: PUT the whole section, keep the
 	 *  record mirror in sync, surface route errors inline (a 400 is a
@@ -335,6 +352,8 @@ export function SettingsDialogBody({
 		): Promise<boolean> => {
 			const authority = writeOrder.current;
 			while (authority.promptDeletion) await authority.promptDeletion;
+			// Whole-section writes must be composed on the post-import mirror.
+			if (revision?.aborted) return false;
 			const ticket = ++authority.issued;
 			authority.pendingWrites++;
 			setError(null);
@@ -348,12 +367,13 @@ export function SettingsDialogBody({
 					const detail = (await res.json().catch(() => ({}))) as {
 						error?: string;
 					};
-					if (ticket === writeOrder.current.issued) setError(`${section}: ${detail.error ?? res.status}`);
+					if (!revision?.aborted && ticket === writeOrder.current.issued) setError(`${section}: ${detail.error ?? res.status}`);
 					return false;
 				}
 				// Only the acknowledged record is canonical: never substitute the
 				// request body, including when normalization leaves the old value.
 				const reply = (await res.json().catch(() => null)) as { settings?: UserSettings; fileAccessError?: string } | null;
+				if (revision?.aborted) return false;
 				const stored = reply?.settings;
 				if (!stored || typeof stored !== "object" || Array.isArray(stored) || stored.version !== 1 ||
 					!stored[section] || typeof stored[section] !== "object" || Array.isArray(stored[section])) {
@@ -372,24 +392,24 @@ export function SettingsDialogBody({
 				notifySettingsSaved(section);
 				return confirms?.(stored) ?? true;
 			} catch (error) {
-				if (ticket === writeOrder.current.issued) setError(`${section}: ${error instanceof Error ? error.message : String(error)}`);
+				if (!revision?.aborted && ticket === writeOrder.current.issued) setError(`${section}: ${error instanceof Error ? error.message : String(error)}`);
 				return false;
 			} finally {
 				authority.pendingWrites--;
 			}
 		},
-		[onAppearanceChange, writeOrder],
+		[onAppearanceChange, writeOrder, revision],
 	);
 
 	async function deletePromptOverride(path: string, remove: () => Promise<boolean>) {
 		const authority = writeOrder.current;
 		// DELETE only acknowledges a key removal. Don't patch a mirror that
 		// hasn't seen preceding full-record ACKs, and never queue a delete.
-		if (authority.promptDeletion || authority.pendingWrites) return "settings-busy" as const;
+		if (revision?.aborted || authority.promptDeletion || authority.pendingWrites) return "settings-busy" as const;
 		const settled = settingsCompletion();
 		authority.promptDeletion = settled.promise;
 		try {
-			if (!await remove()) return "delete-failed" as const;
+			if (!await remove() || revision?.aborted) return "delete-failed" as const;
 			const stored = authority.record;
 			if (stored?.agent?.prompts?.[path] !== undefined) {
 				const patched = { ...stored, agent: composePromptSwitch(stored.agent, path, false) };
@@ -409,6 +429,7 @@ export function SettingsDialogBody({
 	function toggleDisclosure(kind: DisclosureKind) {
 		const authority = writeOrder.current;
 		const save = async () => {
+			if (revision?.aborted) return;
 			const appearance = authority.record?.appearance;
 			const open = resolveExpandByDefault(appearance?.expandByDefault)[kind];
 			await write("appearance", { ...appearance, expandByDefault: { ...appearance?.expandByDefault, [kind]: !open } });
@@ -497,6 +518,10 @@ export function SettingsDialogBody({
 					className="min-w-0 flex-1 overflow-y-auto"
 					data-testid="settings-content"
 				>
+					{refreshFailed && record && <p role="alert" className="m-4 text-xs text-error">
+						Could not refresh settings. Your edits have been kept. {" "}
+						<button type="button" className="underline" onClick={readSettings}>Retry</button>
+					</p>}
 					{error && !activePluginId && selected !== "plugins" && selected !== "core-plugins" && (
 						<p
 							role="alert"
@@ -530,6 +555,7 @@ export function SettingsDialogBody({
 											void write("general", { ...record.general, autoUpdate: on })
 										}
 									/>
+									<LearningDataSection />
 								</SettingsSection>
 							)}
 							{active === "keys" && (

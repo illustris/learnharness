@@ -13,6 +13,7 @@ import { isInputShortcutScopeEligible } from "@/components/plugin-input-focus";
 import { ModelPickerPill } from "@/components/model-picker-pill";
 import { Hint } from "@/components/ui/hint";
 import { notifySettingsSaved, useSettingsSaved } from "@/components/settings-signal";
+import { useServerResync } from "@/components/server-events";
 import { useModelCatalog } from "@/components/model-catalog";
 export { useModelCatalog } from "@/components/model-catalog";
 import { defaultOrderLevel, populateLevel, THINKING_LABEL } from "@/components/thinking-default";
@@ -94,19 +95,34 @@ export function ModelControl({ chatId, onModelChange, seed, onFit }: {
 	// truth) and the models section (the display fallback for a legacy
 	// unstamped session — exactly what the engine resolves); draft mode
 	// reads the models section alone.
+	const recordRequest = useRef<AbortController | null>(null);
+	const sessionVersion = useRef(0);
+	const [modelsRead, setModelsRead] = useState<AbortSignal>();
 	const readRecord = useCallback(() => {
+		recordRequest.current?.abort();
+		const request = new AbortController();
+		recordRequest.current = request;
+		const { signal } = request;
 		if (chatId) {
-			fetch(`/api/chats/${chatId}`)
+			const version = ++sessionVersion.current;
+			fetch(`/api/chats/${chatId}`, { signal, cache: "no-store" })
 				.then((r) => { if (!r.ok) throw new Error(`session read failed: ${r.status}`); return r.json() as Promise<{ settings?: ChatSettings }>; })
-				.then((body) => setSession({ settings: body.settings }))
+				.then((body) => {
+					if (!signal.aborted && version === sessionVersion.current) setSession({ settings: body.settings });
+				})
 				.catch(() => {
 					/* same read-only posture as a models-section failure */
 				});
 		}
-		fetch("/api/settings")
-			.then((r) => r.json() as Promise<{ settings: { models?: ModelsSettings } | null; modelSelectionManaged?: boolean }>)
+		fetch("/api/settings", { signal, cache: "no-store" })
+			.then((r) => {
+				if (!r.ok) throw new Error(`settings read failed: ${r.status}`);
+				return r.json() as Promise<{ settings: { models?: ModelsSettings } | null; modelSelectionManaged?: boolean }>;
+			})
 			.then((body) => {
+				if (signal.aborted) return;
 				setModels(body.settings?.models ?? null);
+				setModelsRead(signal);
 				setManaged(body.modelSelectionManaged === true);
 			})
 			.catch(() => {
@@ -118,10 +134,15 @@ export function ModelControl({ chatId, onModelChange, seed, onFit }: {
 
 	useEffect(() => {
 		readRecord();
+		return () => recordRequest.current?.abort();
 	}, [readRecord]);
 
 	useSettingsSaved((section) => {
 		if (section === "models") readRecord();
+	});
+	useServerResync(({ sections }) => {
+		// A session pin can change even if global models are untouched.
+		if (chatId && !sections.includes("models")) readRecord();
 	});
 
 	// Dual-bound truth: chat mode displays the session's own record,
@@ -164,7 +185,9 @@ export function ModelControl({ chatId, onModelChange, seed, onFit }: {
 	// the paint and row budget together so even the pre-hydration toolbar has
 	// the right height. Learning a ladder from GET /api/models must not restack
 	// it; a different model is the only thing that starts a different budget.
-	const recordReady = chatId
+	// A fixed catalog is authoritative without a session read. Until it
+	// arrives, keep the policy-aware seed rather than painting a dormant pin.
+	const recordReady = managed && seed ? catalog?.allowUserModels === false : chatId
 		? !!(session && (models !== undefined || (session.settings?.model && session.settings.thinkingLevel !== undefined)))
 		: models !== undefined;
 	const displayModel = recordReady ? override?.model : seed?.model;
@@ -213,6 +236,7 @@ export function ModelControl({ chatId, onModelChange, seed, onFit }: {
 	// model + thinkingLevel within the strong slot.
 	const save = useCallback(
 		async (next: ModelsSettings) => {
+			const signal = recordRequest.current?.signal;
 			setError(null);
 			try {
 				const res = await fetch("/api/settings/models", {
@@ -222,6 +246,7 @@ export function ModelControl({ chatId, onModelChange, seed, onFit }: {
 				});
 				if (!res.ok) {
 					const body = (await res.json().catch(() => ({}))) as { error?: string };
+					if (signal?.aborted) return;
 					setError(body.error ?? `settings rejected (${res.status})`);
 					return;
 				}
@@ -231,10 +256,12 @@ export function ModelControl({ chatId, onModelChange, seed, onFit }: {
 				const stored = (
 					(await res.json().catch(() => null)) as { settings?: UserSettings } | null
 				)?.settings?.models;
+				if (signal?.aborted) return;
 				setModels(stored ?? next);
 				setOpen(null);
 				notifySettingsSaved("models");
 			} catch {
+				if (signal?.aborted) return;
 				setError("Could not reach the server — try again.");
 			}
 		},
@@ -248,6 +275,8 @@ export function ModelControl({ chatId, onModelChange, seed, onFit }: {
 	// one session's record, not the slots — no other surface reads it.
 	const saveChat = useCallback(
 		async (next: ChatSettings) => {
+			const signal = recordRequest.current?.signal;
+			const version = ++sessionVersion.current;
 			setError(null);
 			try {
 				const res = await fetch(`/api/chats/${chatId}/settings`, {
@@ -257,13 +286,16 @@ export function ModelControl({ chatId, onModelChange, seed, onFit }: {
 				});
 				if (!res.ok) {
 					const body = (await res.json().catch(() => ({}))) as { error?: string };
+					if (signal?.aborted || version !== sessionVersion.current) return;
 					setError(body.error ?? `settings rejected (${res.status})`);
 					return;
 				}
 				const stored = (await res.json().catch(() => null)) as { settings?: ChatSettings } | null;
+				if (signal?.aborted || version !== sessionVersion.current) return;
 				setSession({ settings: stored?.settings ?? next });
 				setOpen(null);
 			} catch {
+				if (signal?.aborted || version !== sessionVersion.current) return;
 				setError("Could not reach the server — try again.");
 			}
 		},
@@ -280,10 +312,15 @@ export function ModelControl({ chatId, onModelChange, seed, onFit }: {
 				void saveChat({ model: { provider, id }, thinkingLevel: level });
 			} else {
 				// composeSlotModel's empty-string convention: no level = unset.
+				if (modelsRead?.aborted) {
+					setError("Refreshing model settings. Try your selection again.");
+					readRecord();
+					return;
+				}
 				void save(composeSlotModel(models ?? undefined, "strong", provider, id, level ?? ""));
 			}
 		},
-		[chatId, models, save, saveChat],
+		[chatId, models, modelsRead, readRecord, save, saveChat],
 	);
 
 	// Shortcut seams (keyboard wave A): ⌘K opens the model menu (the

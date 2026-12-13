@@ -1,3 +1,4 @@
+import { assertWorkspaceWrite } from "../core/workspace-use.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -103,6 +104,7 @@ export function createPluginTaskRecordStore(directory: string): PluginTaskRecord
 			let descriptor: number | undefined;
 			try {
 				descriptor = fs.openSync(temp, "wx", 0o600);
+				assertWorkspaceWrite();
 				fs.writeFileSync(descriptor, data, "utf8"); fs.fsyncSync(descriptor); fs.closeSync(descriptor); descriptor = undefined;
 				fs.renameSync(temp, file);
 				if (process.platform !== "win32") {

@@ -85,3 +85,8 @@ export { hostedMode } from "./hosted-config.ts";
 export { loadOperatorModels, modelSelectionManaged, modelSelectionRefusal, operatorEndpoint, operatorKeyPresent, MODEL_SELECTION_MANAGED } from "./operator-models.ts";
 export { hostedAuthLogin, hostedAuthCallback, hostedAuthLogout } from "./hosted-auth.ts";
 export { currentUser, requestUser, runAs, sessionResponse, withUser, withUserPage, NOT_SIGNED_IN, type RequestUser } from "./request-user.ts";
+export { archivePresentation, archiveHeldResponse, releaseArchiveHold } from "./learning-archives/holds.ts";
+export { resumeRequest } from './learning-archives/http.ts';
+export {exportPreview,exportDownload} from './learning-archives/download.ts';
+export {startUpload,accessUpload} from './learning-archives/uploads.ts';
+export {reviewUpload,applyUpload,suggestUpload} from './learning-archives/review.ts';

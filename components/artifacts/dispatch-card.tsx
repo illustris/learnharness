@@ -7,6 +7,7 @@ import { ChatActionsContext } from "@/components/chat";
 import { isModelsRefusal, isProviderKeyRefusal, type DispatchJobStatus, type JobKind } from "@/src/core";
 import { BrailleSpinner } from "@/components/braille-spinner";
 import { TranscriptNote } from "@/components/transcript-entry";
+import { useImportedPart } from "../imported-part-context";
 
 /**
  * The dispatch card (contracts.ts "THE ASYNC PROTOCOL" §4): the tool-call
@@ -30,6 +31,11 @@ export function showsToolDispatch(part: { state?: string }): boolean {
 export function DispatchCard({ toolCallId, kind }: { toolCallId: string; kind: JobKind }) {
 	const jobs = useContext(JobsContext);
 	const saved = useContext(SavedDispatchReturnsContext).get(toolCallId);
+	// Only a matched return in this transcript can settle an imported call.
+	// Its ID may also name an unrelated live job on this installation.
+	if (useImportedPart()) return saved?.kind === kind
+		? <DispatchStatusLine label={KIND_LABEL[kind]} outcome={saved.outcome} />
+		: <TranscriptNote>{KIND_LABEL[kind]} dispatched</TranscriptNote>;
 	const job = jobs.find((j) => j.toolCallId === toolCallId);
 	const label = kind === "plugin" ? job?.plugin?.label || job?.plugin?.toolName || KIND_LABEL.plugin : KIND_LABEL[kind];
 

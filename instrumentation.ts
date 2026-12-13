@@ -11,6 +11,9 @@ export async function register() {
 	if (process.env.NEXT_RUNTIME === "nodejs") {
 		// Node's 250 ms per-address default abandons slow IPv4 connects on DNS64 networks with no IPv6 route.
 		(await import("node:net")).setDefaultAutoSelectFamilyAttemptTimeout(2000);
+		// Node-only filesystem recovery must not enter the Edge instrumentation bundle.
+		const { recoverArchiveOwners } = await import('./src/server/learning-archives/recovery.ts');
+		if (!await recoverArchiveOwners()) return;
 		const { initializeModelCatalog } = await import("./src/server/remote-model-catalog.ts");
 		initializeModelCatalog();
 		if (process.env.LH_OIDC_ISSUER !== undefined) {

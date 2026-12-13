@@ -11,6 +11,7 @@ import { DispatchCard, showsToolDispatch } from "@/components/artifacts/dispatch
 import { SvgImage } from "@/components/artifacts/svg-image";
 import { embedLearnerImage, type ArtifactPartProps, type VisualResult } from "@/src/core";
 import { useImageSnapshot } from "./use-image-snapshot";
+import { useImportedPart } from "../imported-part-context";
 
 /**
  * Visual artifact card (W6 → ack protocol): the tool part's output is the
@@ -19,7 +20,7 @@ import { useImageSnapshot } from "./use-image-snapshot";
  * (sub-agent result delivery) via VisualOutputCard.
  *
  * Both display modes use an SVG image document: generated markup and its
- * styles never join the app's DOM. Downloads still contain the original SVG.
+ * styles never join the app's DOM. Only local figures offer the raw SVG download.
  */
 
 /** The svg root's DECLARED width in px, when there is one — the natural
@@ -52,6 +53,7 @@ export function VisualOutputCard({
 	initialInverted?: boolean;
 }) {
 	const result = output as VisualResult | undefined;
+	const imported = useImportedPart();
 	const snapshot = useImageSnapshot(result?.image?.snapshotId);
 	const svg = result?.image && snapshot.image ? embedLearnerImage(result.svg, snapshot.image) : result?.svg ?? "";
 	const overlay = useSessionMermaid();
@@ -64,7 +66,7 @@ export function VisualOutputCard({
 	const [inverted, setInverted] = useState(initialInverted);
 	const toggleInverted = (next: boolean) => {
 		setInverted(next);
-		if (!actions?.chatId || !messageId) return;
+		if (imported || !actions?.chatId || !messageId) return;
 		void fetch(`/api/chats/${actions.chatId}/artifact-ui`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
@@ -153,7 +155,7 @@ export function VisualOutputCard({
 							discIcon={<InvertDiscIcon className="size-3" />}
 						/>
 					)}
-					<button
+					{!imported && <button
 						type="button"
 						aria-label="Download figure as SVG"
 						title="Download as SVG"
@@ -162,7 +164,7 @@ export function VisualOutputCard({
 						className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 					>
 						<DownloadIcon className="size-3.5" />
-					</button>
+					</button>}
 					{overlay && (
 						<button
 							type="button"

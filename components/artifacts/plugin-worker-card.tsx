@@ -6,6 +6,7 @@ import { PluginWorkerResultSurface } from "@/components/plugin-worker-result";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { usePlugins } from "@/components/plugins";
 import { TranscriptChevron, TranscriptSummary } from "@/components/transcript-entry";
+import { useImportedPart } from "../imported-part-context";
 
 /** A later marker is not a native tool result: the original call keeps its ack.
  * Preserve explicit data (including null/false) instead of treating it as absent. */
@@ -25,6 +26,9 @@ export function pluginBackgroundPart(result: PluginBackgroundResult, toolCallId:
  * Only the body is extensible: identity/status and formatter errors remain host-owned. */
 export function PluginWorkerCard({ result, toolCallId }: { result: PluginBackgroundResult; toolCallId: string }) {
 	const { snapshot } = usePlugins();
+	if (useImportedPart()) return <section data-testid="plugin-worker-card">
+		<PluginWorkerResultSurface label={result.toolName} status={result.outcome.status} text={result.text} />
+	</section>;
 	const registration = snapshot.toolRenderers.find(entry => entry.renderer.toolName === result.toolName);
 	const presentation = registration?.renderer.backgroundPresentation ?? "collapsed";
 	const part = pluginBackgroundPart(result, toolCallId);

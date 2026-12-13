@@ -1,4 +1,5 @@
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
+import type { ChatRecord } from "../core/contracts/chat.ts";
 import { ChatInputError } from "../core/input-events.ts";
 import { newMessageId, nativeAnswerContent, pendingPluginQuestionOf, pluginQuestionCallsOf, type LhMessage } from "../core/native-messages.ts";
 import { validatePluginSubmissionImages, type PluginSubmissionImages } from "../core/plugin-submissions.ts";
@@ -13,6 +14,19 @@ import { emit } from "../core/event-bus.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 import { getPluginHost } from "./plugins.ts";
 import { projectNativePoseMessages } from "./antigravity-pose.ts";
+
+type QuestionRecord = Pick<ChatRecord, "messages" | "archive">;
+type SubmissionRecord = QuestionRecord & Pick<ChatRecord, "id">;
+
+function questionDisabled(record: QuestionRecord, occurrence: PluginQuestionOccurrence): boolean {
+	return !!record.archive?.holdId || !!record.archive?.importedMessageIds.includes(occurrence.messageId);
+}
+
+export function requirePluginQuestionTarget(record: QuestionRecord, input: PluginQuestionAnswerInput): PluginQuestionSnapshot {
+	const pending = requireCurrent(record.messages, input);
+	if (questionDisabled(record, pending.occurrence)) throw new ChatInputError("Question unavailable");
+	return pending;
+}
 
 export type QuestionTypeResolution =
 	| { status: "available"; definition: NativePluginQuestionDefinition; signal: AbortSignal; requireActive(): void }
@@ -72,12 +86,12 @@ export interface PreparedPluginQuestionSubmission {
 	snapshot: PluginQuestionSnapshot;
 	signal: AbortSignal;
 	grade?: (signal: AbortSignal) => Promise<PluginQuestionGradingOutcome>;
-	finish(record: { id: string; messages: LhMessage[] }, grading?: PluginQuestionGradingOutcome): LhMessage[];
+	finish(record: SubmissionRecord, grading?: PluginQuestionGradingOutcome): LhMessage[];
 }
 
 /** Synchronous validation/capture only. The caller owns session exclusion and the single write-ahead. */
-export function preparePluginQuestionSubmission(record: { id: string; messages: LhMessage[] }, input: PluginQuestionAnswerInput, resolve: QuestionTypeResolver): PreparedPluginQuestionSubmission {
-	const snapshot = requireCurrent(record.messages, input);
+export function preparePluginQuestionSubmission(record: SubmissionRecord, input: PluginQuestionAnswerInput, resolve: QuestionTypeResolver): PreparedPluginQuestionSubmission {
+	const snapshot = requirePluginQuestionTarget(record, input);
 	const savedContract = JSON.stringify(snapshot), chatId = record.id;
 	const resolution = resolve(snapshot.pluginId, snapshot.typeId, snapshot.contractVersion);
 	if (resolution.status !== "available" || !hasRequiredGrader(snapshot, resolution.definition)) throw new ChatInputError("Question unavailable");
@@ -144,6 +158,7 @@ export function preparePluginQuestionSubmission(record: { id: string; messages: 
 			return Object.freeze(outcome);
 		} } : {}),
 		finish(current, grading) {
+			if (questionDisabled(current, snapshot.occurrence)) throw new ChatInputError("Question unavailable");
 			requireAuthority(gradingSignal);
 			const pending = requireCurrent(current.messages, snapshot);
 			if (current.id !== chatId || JSON.stringify(pending) !== savedContract)
@@ -158,7 +173,7 @@ export function preparePluginQuestionSubmission(record: { id: string; messages: 
 }
 
 /** Historical synchronous callers can only submit saved ungraded questions. */
-export function preparePluginQuestionAnswer(record: { id: string; messages: LhMessage[] }, input: PluginQuestionAnswerInput, resolve: QuestionTypeResolver): LhMessage[] {
+export function preparePluginQuestionAnswer(record: SubmissionRecord, input: PluginQuestionAnswerInput, resolve: QuestionTypeResolver): LhMessage[] {
 	const prepared = preparePluginQuestionSubmission(record, input, resolve);
 	if (prepared.grade) throw new ChatInputError("This question requires grading before acceptance");
 	return prepared.finish(record);
@@ -184,7 +199,8 @@ function unreadablePending(messages: readonly LhMessage[]): { occurrence: Plugin
 	};
 }
 
-export function preparePluginQuestionDismissal(record: { messages: LhMessage[] }, input: PluginQuestionDismissInput): LhMessage[] {
+export function preparePluginQuestionDismissal(record: QuestionRecord, input: PluginQuestionDismissInput): LhMessage[] {
+	if (record.archive?.holdId) throw new ChatInputError("Resume the imported session first.");
 	const pending = pendingPluginQuestionOf(record.messages);
 	if (pending) {
 		const snapshot = requireCurrent(record.messages, input);
@@ -198,9 +214,10 @@ export function preparePluginQuestionDismissal(record: { messages: LhMessage[] }
 }
 
 /** Response-only readiness. Never persisted and never grants authority independently. */
-export function pluginQuestionAvailabilityOf(record: { messages: LhMessage[] }, resolve?: QuestionTypeResolver): { questionId: string; status: "available" | "unavailable" } | undefined {
+export function pluginQuestionAvailabilityOf(record: QuestionRecord, resolve?: QuestionTypeResolver): { questionId: string; status: "available" | "unavailable" } | undefined {
 	const pending = pendingPluginQuestionOf(record.messages);
 	if (!pending) return undefined;
+	if (questionDisabled(record, pending.occurrence)) return { questionId: pending.questionId, status: "unavailable" };
 	let available = false;
 	try {
 		const current = resolve?.(pending.pluginId, pending.typeId, pending.contractVersion);
@@ -212,29 +229,33 @@ export function pluginQuestionAvailabilityOf(record: { messages: LhMessage[] }, 
 	return { questionId: pending.questionId, status: available ? "available" : "unavailable" };
 }
 
-export function pluginQuestionCompatibilityAppends(record: { messages: LhMessage[] }, resolve: QuestionTypeResolver): LhMessage[] {
+export function pluginQuestionCompatibilityAppends(record: QuestionRecord, resolve: QuestionTypeResolver): LhMessage[] {
+	if (record.archive?.holdId) return [];
 	const pending = pendingPluginQuestionOf(record.messages);
 	if (pending) {
+		if (questionDisabled(record, pending.occurrence)) return [];
 		const resolution = resolve(pending.pluginId, pending.typeId, pending.contractVersion);
 		return resolution.status === "incompatible" ? [cancellation(pending.occurrence, pending.questionId, "incompatible")] : [];
 	}
 	const unreadable = unreadablePending(record.messages);
-	return unreadable?.quietEligible ? [cancellation(unreadable.occurrence, unreadable.questionId, "unreadable-protocol")] : [];
+	return unreadable?.quietEligible && !questionDisabled(record, unreadable.occurrence)
+		? [cancellation(unreadable.occurrence, unreadable.questionId, "unreadable-protocol")] : [];
 }
 
 /** Re-read after startup awaits; never write over an active native turn. No migration or wake. */
 export async function reconcilePluginQuestionCompatibility(chatStore: ChatStore, chatId: string): Promise<void> {
 	if (isTurnRunning(chatId)) return;
 	const initial = chatStore.getChat(chatId);
-	if (!initial) return;
+	if (!initial || initial.archive?.holdId) return;
 	const initialMessages = projectNativePoseMessages(initial);
-	if (!pendingPluginQuestionOf(initialMessages) && !unreadablePending(initialMessages)) return;
+	const target = pendingPluginQuestionOf(initialMessages) ?? unreadablePending(initialMessages);
+	if (!target || questionDisabled(initial, target.occurrence)) return;
 	let host: Awaited<ReturnType<typeof getPluginHost>>;
 	try { host = await getPluginHost(); } catch { return; } // unavailable keeps the saved question pending
 	if (isTurnRunning(chatId)) return;
 	const record = chatStore.getChat(chatId);
-	if (!record) return;
-	const appends = pluginQuestionCompatibilityAppends({ messages: projectNativePoseMessages(record) }, (pluginId, typeId, version) => host.resolveQuestionType(pluginId, typeId, version));
+	if (!record || record.archive?.holdId) return;
+	const appends = pluginQuestionCompatibilityAppends({ messages: projectNativePoseMessages(record), archive: record.archive }, (pluginId, typeId, version) => host.resolveQuestionType(pluginId, typeId, version));
 	if (!appends.length) return;
 	chatStore.saveMessages(chatId, [...record.messages, ...appends]);
 	emit("record-changed", { chatId });

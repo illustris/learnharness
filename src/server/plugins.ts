@@ -1,9 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { PATHS, graphFormatFile, renderSettingsFile, userPaths } from "../../config.ts";
+import { PATHS, dataRoot, graphFormatFile, renderSettingsFile, userPaths, usersDir } from "../../config.ts";
 import packageJson from "../../package.json";
 import { emit, subscribe } from "../core/event-bus.ts";
 import { runAs, scopedUser, userDirectoryName, type RequestUser } from "../core/user-context.ts";
+import { claimWorkspaceUse, withWorkspaceUse, workspaceOwner } from "../core/workspace-use.ts";
+import { ArchiveError, privatePath } from "../store/learning-archives/records.ts";
 import { createPluginAgentService } from "../agent/plugin-agents.ts";
 import { createPluginWorkerService } from "../agent/plugin-workers.ts";
 import { registerJobAbort, unregisterJobAbort } from "../agent/subagents/aborts.ts";
@@ -15,9 +17,9 @@ import { createPluginLearningData } from "./plugin-learning.ts";
 import { sideChats } from "./side-chat.ts";
 import { createPluginInference } from "./plugin-inference.ts";
 import { createPluginBackgroundTool, recoverPluginBackgroundJob } from "./plugin-background-tools.ts";
-import { registerPluginWorkerActivity } from "./plugin-worker-activity.ts";
+import { pluginWorkerActivities, registerPluginWorkerActivity } from "./plugin-worker-activity.ts";
 import { deliverJobResult, setPluginJobRecovery, type PluginJobRecovery } from "./jobs.ts";
-import { createPluginHost } from "./plugin-host.ts";
+import { createPluginHost, readState } from "./plugin-host.ts";
 import { createCommunityPluginCatalog } from "./community-plugin-catalog.ts";
 import { createPluginTransport } from "./plugin-transport.ts";
 import { createPluginDocumentConverter } from "./plugin-documents.ts";
@@ -56,6 +58,38 @@ interface UserRuntimesGlobal { __lhPluginsByUser?: Map<string, UserRuntime> }
 function userRuntimes(): Map<string, UserRuntime> {
 	const g = globalThis as typeof globalThis & UserRuntimesGlobal;
 	return (g.__lhPluginsByUser ??= new Map());
+}
+
+/** Called inside the owner's cut. Never create a host, await startup, discover
+ * packages or create a data directory just to inspect archive eligibility. */
+export function assertArchivePlugins(affected?: Set<string>): void {
+	workspaceOwner();
+	const global = globalThis as typeof globalThis & PluginGlobal & UserRuntimesGlobal;
+	const user = scopedUser();
+	const cached = user ? global.__lhPluginsByUser?.get(userDirectoryName(user.sub)) : global.__lhPlugins;
+	const plugins = cached?.host.list() ?? [];
+	if (pluginWorkerActivities().length) {
+		throw new ArchiveError(409, "workspace_busy", "Wait for plugin tasks to finish.");
+	}
+	if (plugins.some(p => p.origin === "community" && p.status === "active" && p.manifest?.backend)) {
+		throw new ArchiveError(409, "workspace_busy", "Disable active community plugins before transferring learning data.");
+	}
+	if (!affected?.size) return;
+	// Core backends cache these files. Check both the persisted choice (even
+	// on a cold host) and the live host in case its state has changed on disk.
+	const root = dataRoot();
+	if (user) {
+		for (const parent of [usersDir(), root]) {
+			const stat = fs.lstatSync(parent, { throwIfNoEntry: false });
+			if (stat && !stat.isDirectory()) throw new ArchiveError(422, "invalid_archive", "Unsafe plugin state directory.");
+		}
+	}
+	const state = readState(privatePath(root, "plugins-state.json"));
+	for (const id of affected) {
+		if (core.ids.includes(id) && (state.enabled[id] === true || plugins.some(p => p.origin === "core" && p.id === id && p.enabled))) {
+			throw new ArchiveError(409, "workspace_busy", `Disable ${id} before importing its data.`);
+		}
+	}
 }
 
 /** One composition per user for every Next entry. Importing this module does
@@ -131,8 +165,9 @@ function buildRuntime(catalog: Catalog, owner?: RequestUser): Runtime {
 		createServices({ manifest, dataDirectory, signal }) {
 			const inference = createPluginInference({ signal, dataDirectory });
 			const agents = ownedApi(createPluginAgentService({
+				claimWorkspaceUse: owned(claimWorkspaceUse),
 				store: createPluginAgentRecordStore(path.join(/* turbopackIgnore: true */ dataDirectory, "agents")),
-				engineFor: owned(inference.engineFor), onUsage: inference.onUsage, signal,
+				engineFor: owned(inference.engineFor), onUsage: owned(inference.onUsage), signal,
 				onChange: owned(() => { if (!signal.aborted) emit("plugin-message", { pluginId: manifest.id, topic: "agents-changed" }); }),
 			}));
 			const workerActivity = registerPluginWorkerActivity({
@@ -140,8 +175,9 @@ function buildRuntime(catalog: Catalog, owner?: RequestUser): Runtime {
 				cancel: taskId => workers.cancel(taskId),
 			});
 			const workers = ownedApi(createPluginWorkerService({
+				claimWorkspaceUse: owned(claimWorkspaceUse),
 				store: createPluginTaskRecordStore(path.join(/* turbopackIgnore: true */ dataDirectory, "tasks")),
-				engineFor: owned(inference.engineFor), onUsage: inference.onUsage, signal,
+				engineFor: owned(inference.engineFor), onUsage: owned(inference.onUsage), signal,
 				onChange: owned(workerActivity),
 			}));
 			const api = ownedApi(inference.inference);
@@ -181,11 +217,13 @@ function buildRuntime(catalog: Catalog, owner?: RequestUser): Runtime {
 	return { host, ready };
 }
 
-export async function initializePlugins(): Promise<void> { await runtime().ready; }
-export async function getPluginHost(): Promise<Host> {
-	const { host, ready } = runtime();
-	await ready;
-	return host;
+export function initializePlugins(): Promise<void> { return withWorkspaceUse(() => runtime().ready); }
+export function getPluginHost(): Promise<Host> {
+	return withWorkspaceUse(async () => {
+		const { host, ready } = runtime();
+		await ready;
+		return host;
+	});
 }
 /** Await startup once; actual factories run synchronously during per-turn Agent construction. */
 export async function getPluginAgentContributions(): Promise<NonNullable<AgentBuildOptions["pluginContributions"]>> {

@@ -3,6 +3,7 @@
 import { ToolContentResponse } from "@/components/ai-elements/message";
 import { StatusBadge } from "@/components/ui/status-badge";
 import type { ArtifactPartProps } from "@/src/core";
+import { ImportedPartContext, useImportedPart } from "./imported-part-context";
 
 /**
  * The practice transcript cards (practice sessions, owner design
@@ -27,16 +28,19 @@ import { ThinkingBlock } from "@/components/thinking-block";
 import { usePopoverDismiss } from "@/components/popover-dismiss";
 import { INTERACTION_LAYER_Z_BASE } from "@/components/host-dialog";
 import { useInteractionLayers } from "@/components/interaction-layers";
+import { useNotifyHub, useServerResync } from "./server-events";
 
 /* TARGET NAMES (owner round 17, 2026-10-06): targets are normalized to
  * opaque node ids at the record seam (owner round 9 — the mastery trace
  * groups on them), so the drawer resolves names at render time. One
- * lazy module-cached fetch of the graph view (the id → name map is a
+ * lazy fetch per window revision (the id -> name map is a
  * few KB); failures degrade to raw ids — observability never breaks the
  * card. */
-let nodeNameMapPromise: Promise<Record<string, string>> | null = null;
-function nodeNameMap(): Promise<Record<string, string>> {
-	nodeNameMapPromise ??= fetch("/api/graph")
+const nodeNameMaps = new WeakMap<AbortSignal, Promise<Record<string, string>>>();
+function nodeNameMap(signal?: AbortSignal): Promise<Record<string, string>> {
+	const cached = signal && nodeNameMaps.get(signal);
+	if (cached) return cached;
+	const names = fetch("/api/graph", { signal, cache: "no-store" })
 		.then((r) => (r.ok ? r.json() : { nodes: [] }))
 		.then((g: { nodes?: Array<{ id?: unknown; name?: unknown }> }) =>
 			Object.fromEntries(
@@ -46,7 +50,8 @@ function nodeNameMap(): Promise<Record<string, string>> {
 			),
 		)
 		.catch(() => ({}));
-	return nodeNameMapPromise;
+	if (signal) nodeNameMaps.set(signal, names);
+	return names;
 }
 
 /** The practice-thinking marker's details (native-messages.ts). */
@@ -65,11 +70,12 @@ export function ProblemCard({ part }: ArtifactPartProps) {
 	// renders — only the call's statement.
 	const input = (part.input ?? {}) as { statement?: string };
 	const statement = typeof input.statement === "string" ? input.statement : "";
+	const imported = useImportedPart(part);
 	return (
 		<div data-testid="problem-card" className="lh-card-enter rounded-xl border bg-card p-4">
 			<div className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">Problem</div>
 			<div className="lh-prose text-[15px]">
-				<ToolContentResponse>{statement}</ToolContentResponse>
+				<ImportedPartContext.Provider value={imported}><ToolContentResponse>{statement}</ToolContentResponse></ImportedPartContext.Provider>
 			</div>
 		</div>
 	);
@@ -95,6 +101,7 @@ const OUTCOME_COLOR: Record<string, string | undefined> = {
 };
 
 export function ConcludeCard({ part }: ArtifactPartProps) {
+	const imported = useImportedPart(part);
 	// The conclusion redesigned (owner round, 2026-10-05): the SOLUTION is
 	// the hero — the modelSolution committed at pose time (part.reveal, the
 	// view-seam join), shown verbatim, never re-authored. The verdict sits
@@ -118,6 +125,7 @@ export function ConcludeCard({ part }: ArtifactPartProps) {
 	}
 
 	return (
+		<ImportedPartContext.Provider value={imported}>
 		<div data-testid="conclude-card" className="lh-card-enter relative rounded-xl border bg-card p-4">
 			{/* The heading row (owner round 3, 2026-10-05): plain 'Concluded'
 			    eyebrow + the outcome in the quiz cards' EXACT chip register —
@@ -153,6 +161,7 @@ export function ConcludeCard({ part }: ArtifactPartProps) {
 				problemInput={(part.problemInput ?? {}) as { mode?: unknown; target?: unknown }}
 			/>
 		</div>
+		</ImportedPartContext.Provider>
 	);
 }
 
@@ -186,20 +195,27 @@ function MetadataPopover({
 	// box, so there is nothing to track.
 	const [anchor, setAnchor] = useState<{ top: number; left: number } | null>(null);
 	const [names, setNames] = useState<Record<string, string> | null>(null);
+	const hub = useNotifyHub();
+	const [refresh, setRefresh] = useState(0);
+	useServerResync(() => {
+		setNames(null);
+		if (open) setRefresh(n => n + 1);
+	});
 	const targets = Array.isArray(problemInput.target)
 		? problemInput.target.filter((t): t is string => typeof t === "string")
 		: [];
 	// Resolve names only when there is something to resolve.
 	useEffect(() => {
-		if (!open || targets.length === 0 || names) return;
+		if (!open || targets.length === 0) return;
+		const signal = hub?.revision();
 		let alive = true;
-		void nodeNameMap().then((m) => {
-			if (alive) setNames(m);
+		void nodeNameMap(signal).then((m) => {
+			if (alive && !signal?.aborted) setNames(m);
 		});
 		return () => {
 			alive = false;
 		};
-	}, [open, targets.length, names]);
+	}, [hub, open, targets.length, refresh]);
 
 	const popupLayer = usePopoverDismiss(rootRef, open, () => setOpen(false), { layerRootRef: panelRef });
 	// ANY scroll closes it (owner law): capture-phase, so every scroller

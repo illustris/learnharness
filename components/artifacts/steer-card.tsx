@@ -2,7 +2,7 @@
 
 import { CircleX } from "lucide-react";
 import type { PdfResult, ResearchResult, SubagentArtifactData } from "@/src/core";
-import type { LhViewMessage, PluginBackgroundResult, PluginSurfaceTarget, SubagentResultMeta } from "@/src/core";
+import type { LhViewMessage, LhViewPart, PluginBackgroundResult, PluginSurfaceTarget, SubagentResultMeta } from "@/src/core";
 import { isSubagentFailure } from "@/src/core";
 import { DemoOutputCard } from "@/components/artifacts/demo-card";
 import { PdfBriefCard, ResearchBriefCard } from "@/components/artifacts/job-card";
@@ -10,14 +10,31 @@ import { VisualOutputCard } from "@/components/artifacts/visual-card";
 import { PluginWorkerCard } from "@/components/artifacts/plugin-worker-card";
 import { WorkerResultDetails } from "@/components/artifacts/worker-result-presentation";
 import { TranscriptNote } from "@/components/transcript-entry";
+import { ImportedPartContext, useImportedPart } from "../imported-part-context";
+
+export interface SubagentSteerPresentation {
+	part?: LhViewPart;
+	data: SubagentArtifactData | undefined;
+	failedBrief: boolean;
+	kind: "block" | "work";
+}
 
 /** Space full failure briefs like the other returned artifact cards, not
  * like the short completion line that a successful brief starts with. */
-export function describeSubagentSteer(message: LhViewMessage) {
-	const data = message.parts.find(part => part.type === "data-subagent-artifact")?.data as SubagentArtifactData | undefined;
+export function describeSubagentSteer(message: LhViewMessage): SubagentSteerPresentation {
+	const part = message.parts.find(p => p.type === "data-subagent-artifact");
+	const data = part?.data as SubagentArtifactData | undefined;
 	const failedBrief = (data?.kind === "research" || data?.kind === "pdf") && isSubagentFailure(data.kind, data.result);
 	const fullCard = failedBrief || data?.kind === "demo" || data?.kind === "visual";
-	return { data, failedBrief, kind: fullCard ? "block" : "work" } as const;
+	return { part, data, failedBrief, kind: fullCard ? "block" : "work" } as const;
+}
+
+interface SteerProps {
+	message: LhViewMessage;
+	pageTarget?: PluginSurfaceTarget;
+	demoSourcePending?: boolean;
+	restoreDemo?: boolean;
+	onDemoOpen?(id: string, running: boolean): void;
 }
 
 /**
@@ -38,14 +55,15 @@ export function describeSubagentSteer(message: LhViewMessage) {
  *   plugin — the separate later task outcome, with an optional registered
  *     tool renderer and a persisted readable fallback (the call keeps its ack).
  */
-export function SubagentSteerCard({ message, presentation = describeSubagentSteer(message), pageTarget, demoSourcePending, restoreDemo, onDemoOpen }: {
-	message: LhViewMessage;
-	presentation?: ReturnType<typeof describeSubagentSteer>;
-	pageTarget?: PluginSurfaceTarget;
-	demoSourcePending?: boolean;
-	restoreDemo?: boolean;
-	onDemoOpen?(id: string, running: boolean): void;
-}) {
+export function SubagentSteerCard(props: SteerProps & { presentation?: SubagentSteerPresentation }) {
+	const presentation = props.presentation ?? describeSubagentSteer(props.message);
+	const imported = useImportedPart(presentation.part ?? props.message.parts.find(p => p.type === "data-subagent-artifact"));
+	return <ImportedPartContext.Provider value={imported}>
+		<SteerBody {...props} presentation={presentation} />
+	</ImportedPartContext.Provider>;
+}
+
+function SteerBody({ message, presentation, pageTarget, demoSourcePending, restoreDemo, onDemoOpen }: SteerProps & { presentation: SubagentSteerPresentation }) {
 	const { data, failedBrief } = presentation;
 	// The abort steer (2026-09 dock semantics): its message-type part is
 	// data-subagent-aborted (the custom-message scheme — the part, not

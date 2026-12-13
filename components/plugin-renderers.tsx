@@ -9,6 +9,8 @@ import { LiveToolCard } from "@/components/artifacts/live-tool-card";
 import { ToolCallCard } from "@/components/artifacts/tool-call-card";
 import { DispatchCard } from "@/components/artifacts/dispatch-card";
 import { JobsContext, pluginJobCallIds } from "@/components/jobs-context";
+import { ImportedPartContext, useImportedPart } from "./imported-part-context";
+import { ProblemCard } from "./practice-cards";
 
 /** The Markdown dispatch uses this same exclusive built-in language. */
 export const BUILTIN_MERMAID_LANGUAGE = "mermaid";
@@ -78,10 +80,11 @@ export function toolFallbackPart(part: LhViewPart): ArtifactPartProps["part"] {
 export function PluginToolRenderer({ part, fallback: suppliedFallback }: { part: LhViewPart; fallback?: ReactNode }) {
 	const { snapshot } = usePlugins();
 	const jobs = useContext(JobsContext);
+	const imported = useImportedPart(part);
 	const toolName = part.type.slice("tool-".length);
 	const background = part.background as PluginToolRenderProps["background"];
 	const pluginId = background?.pluginId, taskId = background?.taskId, status = background?.status;
-	const { registration, dispatched } = pluginToolPresentation(part, snapshot.toolRenderers, jobs);
+	const { registration, dispatched } = pluginToolPresentation(part, snapshot.toolRenderers, jobs, imported);
 	const content = part.result?.content, details = part.result?.details, isError = part.result?.isError;
 	const mount = useMemo<PluginMount>(() => (container, signal) => {
 		if (!registration || !isToolState(part.state)) return;
@@ -93,6 +96,8 @@ export function PluginToolRenderer({ part, fallback: suppliedFallback }: { part:
 		});
 	}, [registration, toolName, part.toolCallId, part.input, part.state, part.output, part.errorText, content, details, isError, pluginId, taskId, status]);
 	if (part.pluginQuestion) return <p role="status" className="text-xs text-muted-foreground">Question unavailable</p>;
+	if (part.pluginProblem) return <ProblemCard part={{ ...part, state: part.state ?? "input-available", toolCallId: part.toolCallId ?? "" }} />;
+	if (imported) return <ToolCallCard part={toolFallbackPart(part)} />;
 	const fallback = suppliedFallback ?? (dispatched
 		? <DispatchCard kind="plugin" toolCallId={part.toolCallId ?? ""} />
 		: <ToolCallCard part={toolFallbackPart(part)} />);
@@ -100,7 +105,10 @@ export function PluginToolRenderer({ part, fallback: suppliedFallback }: { part:
 	return <RendererMount registration={registration} mount={mount} label={`Plugin tool (${toolName})`} fallback={fallback} />;
 }
 
-function pluginToolPresentation(part: LhViewPart, registrations: PluginSnapshot["toolRenderers"], jobs: React.ContextType<typeof JobsContext>) {
+function pluginToolPresentation(part: LhViewPart, registrations: PluginSnapshot["toolRenderers"], jobs: React.ContextType<typeof JobsContext>, imported = part.imported === true) {
+	// Imported call IDs may collide with local jobs. Neither display classification
+	// nor rendering should look up a live job or renderer for archived data.
+	if (imported || part.pluginQuestion || part.pluginProblem) return { registration: undefined, dispatched: false };
 	const registration = isToolState(part.state)
 		? registrations.find(entry => entry.renderer.toolName === part.type.slice("tool-".length))
 		: undefined;
@@ -142,10 +150,14 @@ export function transcriptToolPresentation(part: LhViewPart) {
  * handling. Built-in cards and the hidden settled plan call remain exclusive;
  * only the generic fallback slot is extensible by plugins. */
 export function ToolPartRenderer({ part }: { part: LhViewPart }) {
+	const imported = useImportedPart(part);
 	// Attempts/unreadable metadata must never fall through to raw payloads or
 	// validator error text, including when the renderer is missing.
 	if (part.pluginQuestion) return <p role="status" className="text-xs text-muted-foreground">Question unavailable</p>;
+	if (part.pluginProblem) return <ProblemCard part={{ ...part, state: part.state ?? "input-available", toolCallId: part.toolCallId ?? "" }} />;
 	const builtin = builtinToolPresentation(part);
-	if (builtin) return builtin.Renderer ? <builtin.Renderer part={part as ArtifactPartProps["part"]} /> : null;
+	if (builtin) return builtin.Renderer ? <ImportedPartContext.Provider value={imported}>
+		<builtin.Renderer part={part as ArtifactPartProps["part"]} />
+	</ImportedPartContext.Provider> : null;
 	return <PluginToolRenderer part={part} />;
 }

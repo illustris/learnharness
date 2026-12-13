@@ -203,8 +203,11 @@ function sourcePathCheck(home = os.homedir()): (absolute: string) => boolean {
 	const data = dataRoot();
 	const realData = protectedRealPath(data);
 	const otherUsers = otherUserDataGuard();
+	const archives = path.join(/* turbopackIgnore: true */ dataRoot(), ".learning-archives");
+	const privateRoot = protectedRealPath(archives);
 	return (absolute) => isSensitivePath(absolute, home, auth, data) ||
 		(realData !== data && isPluginCredential(absolute, realData)) ||
+		isWithin(absolute, archives, true) || isWithin(absolute, privateRoot, true) ||
 		homeRoots.some((p) => isWithin(absolute, p, true)) ||
 		files.some((p) => isWithin(absolute, p)) || isCredentialTemp(absolute, credentialDir, authBasename) ||
 		(otherUsers?.(absolute) ?? false);

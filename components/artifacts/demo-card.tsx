@@ -14,6 +14,7 @@ import { findSurfaceBoundary } from "@/components/plugin-surface-targets";
 import type { PanelIntent } from "@/components/right-panel-layout";
 import { Button } from "@/components/ui/button";
 import type { ArtifactPartProps, DemoResult, PluginSurfaceTarget } from "@/src/core";
+import { useImportedPart } from "../imported-part-context";
 
 /**
  * Demo artifact card (W6): while the part is input-available, a job activity
@@ -113,6 +114,7 @@ export function DemoOutputCard({
 	restore?: boolean;
 	onOpenChange?(id: string, running: boolean): void;
 }) {
+	const imported = useImportedPart();
 	const result = output as DemoResult | undefined;
 	if (!result || typeof result.html !== "string" || typeof result.title !== "string") {
 		return (
@@ -133,10 +135,44 @@ export function DemoOutputCard({
 			</div>
 		);
 	}
+	// An imported script requires a fresh click for this message and this
+	// exact source. Never inherit a native panel intent or a replay anchor.
+	if (imported) return <ImportedDemo key={messageId} title={result.title} html={result.html} initialInverted={initialInverted}
+		pageTarget={pageTarget} sourcePending={sourcePending} />;
 	return (
 		<DemoPresentation title={result.title} html={result.html} messageId={messageId} initialInverted={initialInverted} pageTarget={pageTarget}
 			sourcePending={sourcePending} restore={restore} onOpenChange={onOpenChange} />
 	);
+}
+
+function ImportedDemo({ title, html, initialInverted, pageTarget, sourcePending }: {
+	title: string;
+	html: string;
+	initialInverted: boolean;
+	pageTarget?: PluginSurfaceTarget;
+	sourcePending: boolean;
+}) {
+	if (sourcePending) return <ImportedDemoPrompt title={title} />;
+	// Do not pass a message ID: a docked import is ephemeral and inversion
+	// is local. Standalone previews have no page surface to dock into.
+	return pageTarget
+		? <DemoPresentation key={html} title={title} html={html} initialInverted={initialInverted} pageTarget={pageTarget} sourcePending={false} restore={false} />
+		: <ImportedInlineDemo key={html} title={title} html={html} initialInverted={initialInverted} />;
+}
+
+function ImportedInlineDemo({ title, html, initialInverted }: { title: string; html: string; initialInverted: boolean }) {
+	const [opened, setOpened] = useState(false);
+	const [inverted, setInverted] = useState(initialInverted);
+	if (!opened) return <ImportedDemoPrompt title={title} onOpen={() => setOpened(true)} />;
+	return <DemoFrame title={title} html={html} docked={false} inverted={inverted} onInvert={setInverted} sourcePending={false} />;
+}
+
+function ImportedDemoPrompt({ title, onOpen }: { title: string; onOpen?(button: HTMLButtonElement): void }) {
+	return <div className="rounded-xl border bg-card p-4 text-sm text-card-foreground">
+		<p className="font-medium">{title}</p>
+		<p className="my-2 text-muted-foreground">This imported demo runs scripts in a sandbox. Open it only if you trust its source.</p>
+		<Button type="button" variant="outline" disabled={!onOpen} onClick={e => onOpen?.(e.currentTarget)}>Open imported demo</Button>
+	</div>;
 }
 
 const noPanelSubscription = () => () => {};
@@ -160,6 +196,7 @@ function DemoPresentation({ title, html, messageId, initialInverted, pageTarget,
 	onOpenChange?(id: string, running: boolean): void;
 }) {
 	const actions = useContext(ChatActionsContext);
+	const imported = useImportedPart();
 	const original = useRef<HTMLDivElement>(null);
 	const live = useRef<DemoMount | null>(null);
 	const [mount, setMount] = useState<DemoMount | null>(null);
@@ -225,14 +262,18 @@ function DemoPresentation({ title, html, messageId, initialInverted, pageTarget,
 	};
 	return <>
 		<div hidden={!!current && !docked}>
-			<Button type="button" variant="ghost" data-testid="demo-preview"
-				className="group h-auto min-h-10 w-full min-w-0 cursor-pointer rounded-lg border bg-card/60 px-3 py-2.5 text-left hover:bg-accent/70"
-				disabled={sourcePending || !panelSlot?.isConnected} aria-label={`Open ${title} in right panel`}
-				onClick={event => mountDemo(event.currentTarget)}>
-				<DemoHeading title={title}>
-					<ArrowUpRightIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground group-hover:text-foreground group-focus-visible:text-foreground" />
-				</DemoHeading>
-			</Button>
+			{imported ? (
+				<ImportedDemoPrompt title={title} onOpen={panelSlot?.isConnected ? mountDemo : undefined} />
+			) : (
+				<Button type="button" variant="ghost" data-testid="demo-preview"
+					className="group h-auto min-h-10 w-full min-w-0 cursor-pointer rounded-lg border bg-card/60 px-3 py-2.5 text-left hover:bg-accent/70"
+					disabled={sourcePending || !panelSlot?.isConnected} aria-label={`Open ${title} in right panel`}
+					onClick={event => mountDemo(event.currentTarget)}>
+					<DemoHeading title={title}>
+						<ArrowUpRightIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground group-hover:text-foreground group-focus-visible:text-foreground" />
+					</DemoHeading>
+				</Button>
+			)}
 			{docked && !fits && <p role="status" className="mt-1 text-xs text-muted-foreground">Widen the window to show this demo.</p>}
 		</div>
 		<div ref={original} style={{ display: "contents" }} />
@@ -253,13 +294,14 @@ function DemoHeading({ title, children }: { title: string; children: ReactNode }
 function DemoFrame({ title, html, dock, docked, inverted, onInvert, sourcePending }: {
 	title: string;
 	html: string;
-	dock: DockablePageWidget;
+	dock?: DockablePageWidget;
 	docked: boolean;
 	inverted: boolean;
 	onInvert(next: boolean): void;
 	sourcePending: boolean;
 }) {
 	const actions = useContext(ChatActionsContext);
+	const imported = useImportedPart();
 	const frameRef = useRef<HTMLDivElement>(null);
 	const iframeRef = useRef<HTMLIFrameElement>(null);
 	const bridgeWindow = useRef<Window | null>(null);
@@ -273,7 +315,7 @@ function DemoFrame({ title, html, dock, docked, inverted, onInvert, sourcePendin
 			bridgeWindow.current = source;
 			setState(INITIAL_DEMO_BRIDGE_STATE);
 		}
-		dock.restoreFocus(() => {
+		dock?.restoreFocus(() => {
 			if (isInteractionElementVisible(frameRef.current)) {
 				frameRef.current.scrollIntoView?.({ block: "nearest", inline: "nearest" });
 				frameRef.current.focus({ preventScroll: true });
@@ -297,13 +339,13 @@ function DemoFrame({ title, html, dock, docked, inverted, onInvert, sourcePendin
 			? "flex min-h-0 min-w-0 flex-1 flex-col outline-none"
 			: "rounded-xl border bg-card p-4 text-card-foreground outline-none"}>
 			{!docked && <DemoHeading title={title}>
-				<PageWidgetPin dock={dock} title={title} />
+				{dock && <PageWidgetPin dock={dock} title={title} />}
 			</DemoHeading>}
 			{state.error && (
 				<DemoErrorChip
 					title={title}
 					message={state.error}
-					onSend={actions && !sourcePending ? () => actions.sendText(`The demo "${title}" threw an error: ${state.error}`) : undefined}
+					onSend={!imported && actions && !sourcePending ? () => actions.sendText(`The demo "${title}" threw an error: ${state.error}`) : undefined}
 				/>
 			)}
 			<iframe
@@ -334,7 +376,7 @@ function DemoFrame({ title, html, dock, docked, inverted, onInvert, sourcePendin
 					title="Invert colors"
 					discIcon={<InvertDiscIcon className="size-3" />}
 				/>
-				<button
+				{!imported && <button
 					type="button"
 					aria-label="Download demo as HTML"
 					title="Download as HTML"
@@ -343,7 +385,7 @@ function DemoFrame({ title, html, dock, docked, inverted, onInvert, sourcePendin
 					className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 				>
 					<DownloadIcon className="size-3.5" />
-				</button>
+				</button>}
 			</div>
 		</div>
 	);

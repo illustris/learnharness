@@ -14,7 +14,9 @@ import { userPaths } from "../../config.ts";
 import { emit } from "../core/event-bus.ts";
 import type { ChatStore, ChatWriteOptions } from "../core/ports.ts";
 import type { ChatRecord, ChatSettings, ChatSummary, ExtractionRunUsage, ImageSnapshot, PlanTree, SideChatThread, TurnUsage } from "../core/contracts.ts";
-import { CURRENT_CHAT_VERSION } from "../core/contracts.ts";
+import { assertWorkspaceWrite } from "../core/workspace-use.ts";
+import { ARCHIVED_CHAT_VERSION, CURRENT_CHAT_VERSION } from "../core/contracts.ts";
+import { validProvenance } from "./learning-archives/provenance.ts";
 import { sameAntigravityResume, validAntigravityResume, type AntigravityResumeReference, type StoredChatRecord, type StoredSideChatThread } from "../core/antigravity-resume.ts";
 import type { LhMessage } from "../core/native-messages.ts";
 import { activeProblemOf, danglingQuestionOf } from "../core/native-messages.ts";
@@ -65,7 +67,9 @@ function publicChat(record: StoredChatWithSideResume): StoredChatRecord {
 // Ordinary saves keep the Windows in-place fallback even if they carry a
 // resume reference forward. Native input, settlement and reference barriers do not.
 function writeChat(record: StoredChatWithSideResume, requireAtomic = false): void {
-	writeFileAtomicSync(chatFile(record.id), JSON.stringify({ ...record, version: CURRENT_CHAT_VERSION }, null, "\t"), { allowInPlaceFallback: !requireAtomic });
+	const version = record.archive ? ARCHIVED_CHAT_VERSION : CURRENT_CHAT_VERSION;
+	writeFileAtomicSync(chatFile(record.id), JSON.stringify({ ...record, version }, null, "\t"),
+		record.archive ? { mode: 0o600 } : { allowInPlaceFallback: !requireAtomic });
 }
 
 function isJsonObject(value: unknown): value is object {
@@ -87,7 +91,8 @@ function getStoredChat(id: string): StoredChatWithSideResume | null {
 	// this build (the downgrade scenario) reads as absent, never misparsed —
 	// the next read-modify-write must not rewrite what it doesn't understand.
 	const v = "version" in parsed ? parsed.version : undefined;
-	if (typeof v === "number" && v > CURRENT_CHAT_VERSION) {
+	if (v === ARCHIVED_CHAT_VERSION ? !validProvenance(parsed as ChatRecord) : "archive" in parsed) return null;
+	if (typeof v === "number" && v > CURRENT_CHAT_VERSION && v !== ARCHIVED_CHAT_VERSION) {
 		console.error(`[chat ${id}] record stamped with schema version ${v} > ${CURRENT_CHAT_VERSION} — this app build is older; refusing to read it`);
 		return null;
 	}
@@ -179,7 +184,8 @@ async function readEvidenceFile(chats: string, id: string, maxFileBytes: number,
 			const record = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length))) as ChatRecord | null;
 			if (!record || record.id !== id || typeof record.title !== "string" || typeof record.createdAt !== "string" ||
 				typeof record.updatedAt !== "string" || !Array.isArray(record.messages) ||
-				(record.version !== undefined && (!Number.isInteger(record.version) || record.version < 1 || record.version > CURRENT_CHAT_VERSION))) return null;
+				(record.version !== undefined && (!Number.isInteger(record.version) || record.version < 1 || record.version > ARCHIVED_CHAT_VERSION)) ||
+				(record.version === ARCHIVED_CHAT_VERSION ? !validProvenance(record) : "archive" in record)) return null;
 			return record;
 		} finally {
 			await file.close();
@@ -207,7 +213,7 @@ function listChats(projectMessages?: (record: StoredChatRecord) => readonly LhMe
 						console.error(`[chat ${id}] expected updatedAt to be a string — skipping summary`);
 						return null;
 					}
-					const { messages, tree, turns, extractions, imageSnapshots: _imageSnapshots, sideChats: _sideChats, antigravityResume: _antigravityResume, ...summary } = record;
+					const { messages, tree, turns, extractions, imageSnapshots: _imageSnapshots, sideChats: _sideChats, antigravityResume: _antigravityResume, archive: _archive, ...summary } = record;
 					const projected = projectMessages?.(record) ?? messages;
 					return {
 						// turns and extractions stay out of the list payload (list =
@@ -359,6 +365,7 @@ function renameChat(id: string, title: string): ChatRecord {
  *  choreography (core/graph-deletion.ts), not the store's. */
 function deleteChat(id: string): boolean {
 	try {
+		assertWorkspaceWrite();
 		fs.unlinkSync(chatFile(id));
 		removeLeftoverTemps(chatFile(id));
 		emit("chats-changed", {}); // only a real removal — the present-entry law
@@ -416,6 +423,15 @@ function saveSideAntigravityResume(id: string, thread: SideChatThread, expected:
 		stored.antigravityResume = { sessionId: reference.sessionId, messageCount: reference.messageCount, fingerprint: reference.fingerprint };
 	} else delete stored.antigravityResume;
 	writeChat(record, true);
+}
+
+/** Synchronous compare-and-clear, with no intermediate event or scheduling. */
+export function clearArchiveHold(record: ChatRecord, holdId: string): ChatRecord {
+	if (!record.archive || record.archive.holdId !== holdId) throw new Error("Stale archive hold");
+	const { holdId: _hold, ...archive } = record.archive;
+	const released = { ...record, archive };
+	writeChat(released);
+	return released;
 }
 
 export const chatStore: ChatStore = {

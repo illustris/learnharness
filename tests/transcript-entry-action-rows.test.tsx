@@ -574,6 +574,7 @@ test("text capture reads the real host safety-link label but not link controls o
 test("production Chat admits real transcript rows and isolates a scoped refresh from its content and neighbors", async () => {
 	const messages: LhMessage[] = [
 		{ id: "learner", role: "user", timestamp: 1, content: "My synthetic question." },
+		assistant("archived", [text("Imported tutor prose.")]),
 		assistant("lesson", [text("Visible **tutor** prose."), { type: "thinking", thinking: "PRIVATE_REASONING" }, call("read", { path: "test.txt" }), call("read", { path: "test2.txt" }), text("  ")]),
 		{ id: "context", role: "custom", customType: "compaction", display: true, content: "PRIVATE_SUMMARY", timestamp: 6, details: { firstKeptMessageId: "lesson", tokensBefore: 3000, at: "fixture" } },
 		{ id: "before-pending", role: "user", timestamp: 7, content: "A separate segment." },
@@ -582,7 +583,8 @@ test("production Chat admits real transcript rows and isolates a scoped refresh 
 	];
 	let renders = 0;
 	const TrackedChat = new Proxy(Chat, { apply(target, self, args) { renders++; return Reflect.apply(target, self, args); } });
-	const tree = <TrackedChat chatId="one" title="Synthetic transcript" initialMessages={messages} />;
+	const importedMessageIds = ["archived"];
+	const tree = <TrackedChat chatId="one" title="Synthetic transcript" initialMessages={messages} importedMessageIds={importedMessageIds} />;
 	const seen: PluginTranscriptEntryActionContext[] = [], inspected: PluginTranscriptEntry[] = [], other: string[] = [];
 	const observed: string[] = [];
 	let changed: string | undefined, handle!: PluginTranscriptEntryActionRegistration;
@@ -626,7 +628,7 @@ test("production Chat admits real transcript rows and isolates a scoped refresh 
 			const url = String(input);
 			if (url === "/api/models") return Response.json({ providers: [], models: [], slots: {} });
 			if (url === "/api/settings") return Response.json({});
-			if (url === "/api/chats/one") return Response.json({ id: "one", messages });
+			if (url === "/api/chats/one") return Response.json({ id: "one", messages, importedMessageIds });
 			if (url === "/api/chats/one/side-chats") return Response.json({ threads: [] });
 			if (url === "/api/jobs?chatId=one") return Response.json({ jobs: [], turnInFlight: false });
 			assert.fail(`Unexpected fixture request: ${url}`);
@@ -634,6 +636,9 @@ test("production Chat admits real transcript rows and isolates a scoped refresh 
 	});
 	try {
 		const column = f.document.querySelector<HTMLElement>("[data-session-find-root]")!;
+		const archived = column.querySelector<HTMLElement>('[data-source-message-id="archived"]:not([data-transcript-anchor])')!;
+		assert.match(archived.textContent!, /Imported tutor prose/);
+		assert.equal(archived.closest(".lh-transcript-action-entry")?.querySelector("[data-transcript-plugin-action]") ?? null, null);
 		const tutor = column.querySelector<HTMLElement>('[data-source-message-id="lesson"]:not([data-transcript-anchor])')!;
 		const row = tutor.closest<HTMLElement>(".lh-transcript-action-entry")!;
 		const button = row.querySelector<HTMLButtonElement>("[data-transcript-plugin-action]")!;

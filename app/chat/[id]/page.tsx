@@ -2,7 +2,7 @@ import { notFound } from "next/navigation";
 import { ChatFromSeed } from "@/components/chat";
 import { serializeSessionSeed } from "@/components/session-seed";
 import { slotsConfigured } from "@/src/core";
-import { compactionInFlight, firstComposerModel, getChat, inferenceSettings, isTurnRunning, projectNativePoseMessages, readDispatchJobStatuses, turnFailure, withUserPage } from "@/src/server";
+import { archivePresentation, compactionInFlight, firstComposerModel, getChat, inferenceSettings, isTurnRunning, projectNativePoseMessages, readDispatchJobStatuses, turnFailure, withUserPage } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
@@ -33,6 +33,7 @@ export default withUserPage(async function ChatPage({
 			title={chat.title}
 			kind={chat.kind ?? "teach"}
 			seedJson={seedJson}
+			{...archivePresentation(chat)}
 			initialError={turnFailure(chat.id)}
 			initialConfigured={slotsConfigured(record?.models)}
 			initialPrompt={prompt}

@@ -4,6 +4,7 @@ import { ClipboardCheckIcon } from "lucide-react";
 import { TranscriptChevron, TranscriptSummary } from "@/components/transcript-entry";
 import { ToolContentResponse } from "@/components/ai-elements/message";
 import { parseProbeDoneInput, type ProbeDoneResult } from "@/src/core";
+import { ImportedPartContext, useImportedPart } from "../imported-part-context";
 
 /**
  * The probe conclusion card (docs/archive/probe-teach-split.md §2): renders the
@@ -24,7 +25,8 @@ import { parseProbeDoneInput, type ProbeDoneResult } from "@/src/core";
  * Native disclosure state is local to this mounted card, not persisted.
  * Refusals, malformed calls and the writing fallback remain visible/plain.
  */
-export function ProbeDoneCard({ part }: { part: { input?: unknown; output?: unknown; state?: unknown } }) {
+export function ProbeDoneCard({ part }: { part: { input?: unknown; output?: unknown; state?: unknown; imported?: boolean } }) {
+	const imported = useImportedPart(part);
 	const output = part.output as ProbeDoneResult | undefined;
 	const state = typeof part.state === "string" ? part.state : "";
 
@@ -69,19 +71,21 @@ export function ProbeDoneCard({ part }: { part: { input?: unknown; output?: unkn
 				</span>
 				<TranscriptChevron />
 			</TranscriptSummary>
-			<div className="divide-y">
-				{strands.map((s, i) => (
-					<div key={i} className="px-3 py-2">
-						<ToolContentResponse className="text-sm font-medium">{s.strand}</ToolContentResponse>
-						<ToolContentResponse className="mt-0.5 text-sm text-muted-foreground">{s.assessment}</ToolContentResponse>
-					</div>
-				))}
-				{assessment?.summary && (
-					<div className="px-3 py-2">
-						<ToolContentResponse className="text-sm text-muted-foreground">{assessment.summary}</ToolContentResponse>
-					</div>
-				)}
-			</div>
+			<ImportedPartContext.Provider value={imported}>
+				<div className="divide-y">
+					{strands.map((s, i) => (
+						<div key={i} className="px-3 py-2">
+							<ToolContentResponse className="text-sm font-medium">{s.strand}</ToolContentResponse>
+							<ToolContentResponse className="mt-0.5 text-sm text-muted-foreground">{s.assessment}</ToolContentResponse>
+						</div>
+					))}
+					{assessment?.summary && (
+						<div className="px-3 py-2">
+							<ToolContentResponse className="text-sm text-muted-foreground">{assessment.summary}</ToolContentResponse>
+						</div>
+					)}
+				</div>
+			</ImportedPartContext.Provider>
 		</details>
 	);
 }

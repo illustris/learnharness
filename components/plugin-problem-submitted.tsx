@@ -11,6 +11,7 @@ import { ThinkingBlock } from "./thinking-block";
 import { SubmittedImages } from "./submitted-images";
 import { StatusBadge } from "./ui/status-badge";
 import { readOutcomeBadge } from "./plugin-badge";
+import { useImportedPart } from "./imported-part-context";
 
 export function PluginProblemSubmitted(props: { data: unknown; snapshot?: PluginProblemSnapshot | null; chatId: string }) {
   const { snapshot } = usePlugins();
@@ -23,11 +24,12 @@ export function PluginProblemSubmittedContent({ data, snapshot, chatId, registra
   const submitted = readPluginProblemSubmission(data);
   return submitted ? <SubmittedBody submitted={submitted} snapshot={snapshot} chatId={chatId} registration={registration} /> : <p role="status">Problem unavailable</p>;
 }
-function SubmittedBody({ submitted, snapshot, chatId, registration }: { submitted: PluginProblemSubmission; snapshot?: PluginProblemSnapshot | null; chatId: string; registration?: ProblemRendererRegistration }) {
+function SubmittedBody({ submitted, snapshot, chatId, registration: supplied }: { submitted: PluginProblemSubmission; snapshot?: PluginProblemSnapshot | null; chatId: string; registration?: ProblemRendererRegistration }) {
   const root = useRef<HTMLDivElement>(null), header = useRef<HTMLSpanElement>(null), footer = useRef<HTMLDivElement>(null);
   const [failed, setFailed] = useState(false);
   const [hostBadge, setHostBadge] = useState<{ owner: object; portal: ReactPortal } | null>(null);
   const bound = snapshot?.problemId === submitted.problemId && snapshot.pluginId === submitted.pluginId && snapshot.typeId === submitted.typeId && snapshot.contractVersion === submitted.contractVersion;
+  const registration = useImportedPart() ? undefined : supplied;
   const current = registration?.isCurrent?.() !== false;
   const renderer = current && bound && registration?.pluginId === snapshot.pluginId && registration.renderer.id === snapshot.typeId && registration.renderer.supportedContractVersions.includes(snapshot.contractVersion) ? registration.renderer : undefined;
   const mount = renderer?.mountSubmitted;

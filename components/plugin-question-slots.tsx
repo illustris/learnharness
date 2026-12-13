@@ -9,16 +9,19 @@ import { ToolContentResponse } from "./ai-elements/message";
 import { ThinkingBlock } from "./thinking-block";
 import { StatusBadge } from "./ui/status-badge";
 import { readOutcomeBadge } from "./plugin-badge";
+import { useImportedPart } from "./imported-part-context";
 
 export function questionMountContext(snapshot: PluginQuestionSnapshot, chatId: string, signal: AbortSignal): PluginQuestionMountContext {
 	return Object.freeze({ input: freezePluginQuestionValue(clonePluginQuestionJson(snapshot.input)) as unknown as PluginQuestionSnapshot["input"], chatId, questionId: snapshot.questionId, contractVersion: snapshot.contractVersion, variant: snapshot.variant, signal });
 }
 
-export function PluginQuestionPresentation({ snapshot, chatId, registration, answer, failed, headerRoot, footerRoot }: {
+export function PluginQuestionPresentation({ snapshot, chatId, registration: supplied, answer, failed, headerRoot, footerRoot }: {
 	snapshot: PluginQuestionSnapshot; chatId: string; registration?: QuestionRendererRegistration; answer?: PluginQuestionAnswer; failed?: () => void; headerRoot?: RefObject<HTMLElement | null>; footerRoot?: RefObject<HTMLElement | null>;
 }) {
 	const root = useRef<HTMLDivElement>(null);
 	const [unavailable, setUnavailable] = useState(false);
+	const imported = useImportedPart();
+	const registration = imported ? undefined : supplied;
 	const [hostBadge, setHostBadge] = useState<{ owner: object; portal: ReactPortal } | null>(null);
 	const current = registration?.isCurrent?.() !== false;
 	const renderer = current && registration?.pluginId === snapshot.pluginId && registration.renderer.id === snapshot.typeId && registration.renderer.supportedContractVersions.includes(snapshot.contractVersion) ? registration.renderer : undefined;
@@ -86,6 +89,7 @@ export function PluginQuestionPresentation({ snapshot, chatId, registration, ans
 		{/* Keep the host root attached even during fallback so a replacement
 		    generation can mount immediately; each mount still owns its child. */}
 		<div ref={root} hidden={fallback} />
+		{imported && answer && <ToolContentResponse>{snapshot.input.question}</ToolContentResponse>}
 		{fallback && (answer
 			? <div className="whitespace-pre-wrap text-sm">{typeof answer.answer === "string" ? answer.answer : JSON.stringify(answer.answer, null, 2)}</div>
 			: <ToolContentResponse>{snapshot.input.question}</ToolContentResponse>)}

@@ -24,8 +24,14 @@
  * React glue is an adapter seam like lh:turn-state (untested by
  * precedent, components/session.ts).
  */
-import { createContext, useContext, useEffect, useMemo, useRef, type ReactNode } from "react";
-import { SERVER_EVENT_TYPES, type ServerEventType, type ServerEvents } from "@/src/core";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { IMPORT_SETTINGS_SECTIONS, SERVER_EVENT_TYPES, type ImportSettingsSection, type ServerEventType, type ServerEvents } from "@/src/core";
+import { notifySettingsSaved } from "./settings-signal";
+
+type Resync = {
+	reason: "open" | "reconnect" | "import" | "refresh";
+	sections: readonly ImportSettingsSection[];
+};
 
 /** The minimal source surface the provider consumes — EventSource behind
  *  this in production, fakes in tests. */
@@ -158,7 +164,18 @@ export async function probeSession(fetchImpl: typeof fetch = fetch): Promise<"si
  *  dispatch is safe). */
 export function createNotifyHub() {
 	const byType = new Map<string, Set<(data: never) => void>>();
-	const resyncs = new Set<() => void>();
+	const resyncs = new Set<(change: Resync) => void>();
+	let opened = false;
+	let revision = new AbortController();
+	function resync(reason: Resync["reason"], sections: Resync["sections"] = IMPORT_SETTINGS_SECTIONS) {
+		// A new cache identity even when no reader is currently mounted.
+		revision.abort();
+		revision = new AbortController();
+		for (const cb of [...resyncs]) {
+			try { cb({ reason, sections }); }
+			catch (err) { console.error("[events] resync handler failed:", err); }
+		}
+	}
 	return {
 		subscribe<K extends ServerEventType>(type: K, cb: (payload: ServerEvents[K]) => void) {
 			const set = byType.get(type) ?? new Set<(data: never) => void>();
@@ -167,11 +184,10 @@ export function createNotifyHub() {
 			set.add(slot);
 			return () => set.delete(slot);
 		},
-		/** Resync callbacks: fired on the source's every (re)open — "you may
-		 *  have missed events while disconnected; refetch". A consumer that
-		 *  mounts while ALREADY open gets no fire (it missed nothing by
-		 *  birth); its own mount fetch is its initial truth. */
-		onResync(cb: () => void) {
+		/** A reconnect may have missed any changes. A live import can name
+		 * the precise preferences to re-read. Neither replays any writes. */
+		revision: () => revision.signal,
+		onResync(cb: (change: Resync) => void) {
 			resyncs.add(cb);
 			return () => resyncs.delete(cb);
 		},
@@ -180,7 +196,7 @@ export function createNotifyHub() {
 		 *  a bad frame must never half-fire. */
 		dispatch(name: string, raw: string) {
 			const set = byType.get(name);
-			if (!set) return;
+			if (!set && name !== "workspace-imported") return;
 			let payload: unknown;
 			try {
 				payload = JSON.parse(raw);
@@ -188,6 +204,15 @@ export function createNotifyHub() {
 				console.error(`[events] unparseable frame for ${name}:`, err);
 				return;
 			}
+			if (name === "workspace-imported") {
+				if (!payload || typeof payload !== "object" || !("sections" in payload)) return;
+				const names = payload.sections;
+				if (!Array.isArray(names)) return;
+				const sections = IMPORT_SETTINGS_SECTIONS.filter(section => names.includes(section));
+				payload = { sections };
+				resync("import", sections);
+			}
+			if (!set) return;
 			for (const cb of [...set]) {
 				try {
 					(cb as unknown as (data: unknown) => void)(payload);
@@ -197,13 +222,12 @@ export function createNotifyHub() {
 			}
 		},
 		fireOpen() {
-			for (const cb of [...resyncs]) {
-				try {
-					cb();
-				} catch (err) {
-					console.error("[events] resync handler failed:", err);
-				}
-			}
+			const reason = opened ? "reconnect" : "open";
+			opened = true;
+			resync(reason);
+		},
+		refresh() {
+			resync("refresh");
 		},
 	};
 }
@@ -239,6 +263,9 @@ export function ServerEventsProvider({ children, connect }: { children: ReactNod
 				if (state === "signed-out") window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
 			});
 		};
+		const stopSettings = hub.onResync(({ sections }) => {
+			for (const section of sections) notifySettingsSaved(section);
+		});
 		const disconnect = wireSource((connect ?? openEventsChannel)(), hub, onChannelError);
 		// One interceptor per window: fetch 401s and the probe share this event.
 		const sessionGuard = installSessionGuard(window);
@@ -248,11 +275,24 @@ export function ServerEventsProvider({ children, connect }: { children: ReactNod
 		window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
 		return () => {
 			disconnect();
+			stopSettings();
 			window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
 			sessionGuard.uninstall();
 		};
 	}, [hub, connect]);
-	return <EventsContext.Provider value={hub}>{children}</EventsContext.Provider>;
+	return <EventsContext.Provider value={hub}>{children}<ImportNotice /></EventsContext.Provider>;
+}
+
+function ImportNotice() {
+	const hub = useNotifyHub();
+	const [visible, setVisible] = useState(false);
+	useServerEvent("workspace-imported", () => setVisible(true));
+	if (!visible) return null;
+	return <div role="status" className="fixed right-4 bottom-4 z-50 flex max-w-[calc(100vw-2rem)] flex-wrap items-center gap-3 rounded-lg border bg-popover px-4 py-3 text-sm shadow-lg">
+		Workspace imported.
+		<button type="button" className="rounded-md bg-accent px-3 py-1.5" onClick={() => { hub?.refresh(); setVisible(false); }}>Refresh</button>
+		<button type="button" className="text-muted-foreground hover:text-foreground" onClick={() => setVisible(false)}>Dismiss</button>
+	</div>;
 }
 
 /** Subscribe to one event type for this component's lifetime. The callback
@@ -272,15 +312,15 @@ export function useServerEvent<K extends ServerEventType>(type: K, cb: (payload:
 	}, [hub, type]);
 }
 
-/** Refetch truth on every (re)connect of the window's channel — the
- *  self-heal seam for EventSource reconnects and dev-server restarts. */
-export function useServerResync(cb: () => void): void {
+/** Refresh in place on import, explicit refresh and (re)connect. Standalone
+ * controls outside the app shell still use their own mount reads. */
+export function useServerResync(cb: (change: Resync) => void): void {
 	const hub = useContext(EventsContext);
-	if (!hub) throw new Error("useServerResync requires <ServerEventsProvider>");
 	const cbRef = useRef(cb);
 	cbRef.current = cb;
 	useEffect(() => {
-		const off = hub.onResync(() => cbRef.current());
+		if (!hub) return;
+		const off = hub.onResync(change => cbRef.current(change));
 		return () => {
 			off();
 		};

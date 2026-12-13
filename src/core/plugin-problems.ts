@@ -249,7 +249,7 @@ export function pluginProblemById(messages: readonly LhMessage[], problemId: str
 /** Associate only the actual result batch belonging to this physical call occurrence.
  * Pose ACKs persist in practice, so no second annotation/stream-ledger protocol is needed.
  */
-export function pluginProblemForCall(messages: readonly LhMessage[], occurrence: PluginQuestionOccurrence): PluginProblemSnapshot | null {
+function problemAck(messages: readonly LhMessage[], occurrence: PluginQuestionOccurrence) {
   const mi = messages.findIndex(message => message.id === occurrence.messageId && message.role === "assistant");
   if (mi < 0) return null;
   const owner = messages[mi] as { content: { type: string; id?: string; name?: string }[] };
@@ -259,8 +259,21 @@ export function pluginProblemForCall(messages: readonly LhMessage[], occurrence:
     const result = messages[index] as LhMessage & { toolCallId?: string; toolName?: string; isError?: boolean; details?: { pluginProblem?: unknown } };
     if (result.role === "assistant") break;
     if (result.role === "toolResult" && result.toolCallId === call.id && result.toolName === call.name) {
-      return result.isError ? null : readPluginProblemSnapshot(result.details?.pluginProblem);
+      return result.isError ? null : result;
     }
   }
   return null;
+}
+
+export function pluginProblemForCall(messages: readonly LhMessage[], occurrence: PluginQuestionOccurrence): PluginProblemSnapshot | null {
+  const result = problemAck(messages, occurrence);
+  return result ? readPluginProblemSnapshot(result.details?.pluginProblem) : null;
+}
+
+/** A fast-forward can supply just the acknowledgement of a local call. Its
+ * snapshot is historical too, even if the assistant message was already here. */
+export function importedPluginProblem(messages: readonly LhMessage[], occurrence: PluginQuestionOccurrence, importedMessageIds: readonly string[] | ReadonlySet<string>): boolean {
+  if ("has" in importedMessageIds ? importedMessageIds.has(occurrence.messageId) : importedMessageIds.includes(occurrence.messageId)) return true;
+  const result = problemAck(messages, occurrence);
+  return !!result && ("has" in importedMessageIds ? importedMessageIds.has(result.id) : importedMessageIds.includes(result.id));
 }

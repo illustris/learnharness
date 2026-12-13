@@ -35,7 +35,8 @@ export function createPluginLearningData(deps: PluginLearningDeps): PluginLearni
 			if (typeof id !== "string" || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("Invalid learning session id");
 			const stored = deps.chatStore.getChat(id);
 			if (!stored) return null;
-			const { antigravityResume: _nativeSession, ...record } = stored;
+			// Neither native continuation authority nor quarantined archive schemas are learning data.
+			const { antigravityResume: _nativeSession, archive: _archive, ...record } = stored;
 			return { ...record, messages: projectNativePoseMessages(stored, deps.isBusy(id)), ...(record.sideChats && deps.projectSideThreads ? { sideChats: deps.projectSideThreads(stored) } : {}) };
 		},
 		graph: () => graphSnapshot({ chatStore: deps.chatStore, graphStore: deps.graphStore }),

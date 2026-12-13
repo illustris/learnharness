@@ -20,6 +20,8 @@ export interface PluginAgentServiceDeps {
 	store: PluginAgentRecordStore;
 	/** Host-only offline transport fixture. */
 	runAcp?: RunAcpBinary;
+	/** The host reserves the workspace before accepting an input, not after send returns. */
+	claimWorkspaceUse?: () => () => void;
 	engineFor(model: PluginModelSpec, purpose: PluginCallPurpose): Promise<PiEngine> | PiEngine;
 	onUsage?: (model: PluginModelSpec, usage: Usage) => void;
 	signal?: AbortSignal;
@@ -245,7 +247,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 		}
 		commit(s, { ...s.record, status: s.record.pending.length ? "waiting" : "interrupted", error: "Run cancelled" });
 	};
-	const launch = (s: Session, d: PluginAgentDefinition, purpose: PluginCallPurpose, inputStart: number, staged?: StagedNativeAnswer) => {
+	const launch = (s: Session, d: PluginAgentDefinition, purpose: PluginCallPurpose, inputStart: number, release: (() => void) | undefined, staged?: StagedNativeAnswer) => {
 		const run: Run = { controller: new AbortController(), native: d.model.provider === ANTIGRAVITY_PROVIDER, cancelled: false, staged };
 		s.run = run; // Reserve the writer before engine resolution or any other await.
 		const active = () => {
@@ -421,6 +423,8 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			} finally {
 				if (s.run === run) s.run = undefined;
 				if (!disposed) { s.partial = undefined; notify(s); }
+				// A terminal notification can synchronously start another writer.
+				if (release) queueMicrotask(release);
 			}
 		})();
 	};
@@ -436,6 +440,14 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 	};
 	const accepted = (s: Session, options: PluginAgentInputOptions, patch: Partial<StoredPluginAgentRecord>, nativeAdmission = false) => {
 		commit(s, { ...s.record, ...patch, error: undefined, acceptedInputs: [...s.record.acceptedInputs, options.requestId] }, { nativeAdmission });
+	};
+	const acceptInput = (s: Session, d: PluginAgentDefinition, options: PluginAgentInputOptions, patch: Partial<StoredPluginAgentRecord>, inputStart: number, fallback: PluginCallPurpose = "user") => {
+		const release = deps.claimWorkspaceUse?.();
+		try {
+			accepted(s, options, patch, d.model.provider === ANTIGRAVITY_PROVIDER);
+		} catch (error) { release?.(); throw error; }
+		if (patch.status === "running") launch(s, d, options.purpose ?? fallback, inputStart, release);
+		else release?.(); // A partial answer has no detached writer.
 	};
 	const service: PluginAgentService = {
 		register(input) {
@@ -471,7 +483,8 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			const now = new Date().toISOString();
 			const s: Session = { listeners: new Set(), record: { version: 1, id: randomUUID(), definitionId,
 				createdAt: now, updatedAt: now, messages: [], pending: [], status: "idle", acceptedInputs: [] } };
-			commit(s, s.record);
+			const release = deps.claimWorkspaceUse?.();
+			try { commit(s, s.record); } finally { release?.(); }
 			sessions.set(s.record.id, s);
 			return snapshot(s);
 		},
@@ -486,8 +499,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			const native = d.model.provider === ANTIGRAVITY_PROVIDER;
 			if (native) assertCurrentRecord(s);
 			const inputStart = canonicalHistory(s.record.messages).length;
-			accepted(s, options, { status: "running", messages: [...s.record.messages, { role: "user", content: text, timestamp: Date.now() }] }, native);
-			launch(s, d, options.purpose ?? "user", inputStart);
+			acceptInput(s, d, options, { status: "running", messages: [...s.record.messages, { role: "user", content: text, timestamp: Date.now() }] }, inputStart);
 			return snapshot(s);
 		},
 		async answer(id, toolCallId, value, options) {
@@ -536,7 +548,8 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 				const stagedOptions = { requestId: options.requestId, purpose: options.purpose };
 				const baseRecord = s.record;
 				return new Promise<PluginAgentSnapshot>((resolve, reject) => {
-					launch(s, d, stagedOptions.purpose ?? "user", inputStart, {
+					// This run owns the lease through preflight and settlement, not just until accept resolves.
+					launch(s, d, stagedOptions.purpose ?? "user", inputStart, deps.claimWorkspaceUse?.(), {
 						proof: nativeInput, preparedInput, messages: stagedMessages, committed: false, reject,
 						accept: observed => {
 							if (s.record !== baseRecord || !sameAntigravityResume(s.record.antigravityResume, observed)) throw new Error("External input changed before admission");
@@ -547,8 +560,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 					});
 				});
 			}
-			accepted(s, options, { messages, pending: remaining, status: remaining.length ? "waiting" : "running" });
-			if (!remaining.length) launch(s, d, options.purpose ?? "user", canonicalHistory(messages).length - 1);
+			acceptInput(s, d, options, { messages, pending: remaining, status: remaining.length ? "waiting" : "running" }, remaining.length ? 0 : canonicalHistory(messages).length - 1);
 			return snapshot(s);
 		},
 		async run(id, options) {
@@ -564,8 +576,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 				assertCurrentRecord(s);
 				inputStart = nativeRunInputStart(s.record.messages);
 			}
-			accepted(s, options, { status: "running" }, native);
-			launch(s, d, options.purpose ?? "background", inputStart);
+			acceptInput(s, d, options, { status: "running" }, inputStart, "background");
 			return snapshot(s);
 		},
 		abort(id) { open(); cancel(session(id)); },

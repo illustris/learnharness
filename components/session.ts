@@ -15,10 +15,11 @@
  */
 
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
-import type { ChatInput, LhMessage, QuestionAnswerData } from "@/src/core";
+import type { ArchivePresentation, ChatInput, LhMessage, QuestionAnswerData } from "@/src/core";
 import { SessionModel, type SessionState } from "@/components/session-core";
 
-export interface UseChatSessionOptions {
+export interface UseChatSessionOptions extends ArchivePresentation {
+	initiallyCompacting?: boolean;
 	chatId: string;
 	/** The native record seed (server-rendered page or a full sync). */
 	initialMessages: LhMessage[];
@@ -30,12 +31,13 @@ export interface UseChatSessionOptions {
 	selectedModel?: string;
 }
 
-export function useChatSession({ chatId, initialMessages, initialError, initiallyInFlight, selectedModel }: UseChatSessionOptions) {
+export function useChatSession(options: UseChatSessionOptions) {
+	const { chatId, initiallyInFlight, selectedModel } = options;
 	// The model is per-mount (chatId-keyed component); onChange forces the
 	// re-render. The ref pattern keeps it stable across renders.
 	const modelRef = useRef<SessionModel | null>(null);
 	if (modelRef.current === null) {
-		modelRef.current = new SessionModel({ chatId, initialMessages, initialError });
+		modelRef.current = new SessionModel(options);
 	}
 	const model = modelRef.current;
 	// The render VERSION — bumped by every model change, so the state memo
@@ -123,19 +125,39 @@ export function useChatSession({ chatId, initialMessages, initialError, initiall
 	const questionDraft = useCallback((questionKey: string) => model.questionDraft(questionKey), [model]);
 	const questionImageDraft = useCallback((questionKey: string) => model.questionImageDraft(questionKey), [model]);
 	const saveQuestionDraft = useCallback((questionKey: string, draft: Parameters<SessionModel["saveQuestionDraft"]>[1]) => model.saveQuestionDraft(questionKey, draft), [model]);
-	const setMessages = useCallback((record: LhMessage[], turnError?: string, availability?: Parameters<SessionModel["setMessages"]>[2], problemAvailability?: Parameters<SessionModel["setMessages"]>[3]) => model.setMessages(record, turnError, availability, problemAvailability), [model]);
+	const setMessages = useCallback((...args: Parameters<SessionModel["setMessages"]>) => model.setMessages(...args), [model]);
+	const refreshRecord = useCallback(() => model.refreshRecord(), [model]);
+	// Retained callbacks (e.g. a side question waiting for dictation) belong
+	// to their original view, even if a refresh has already finished.
+	const inputBlocked = useCallback(() => model.inputBlocked(state.refreshTicket), [model, state.refreshTicket]);
+	const openingAllowed = useCallback(() => model.openingAllowed(), [model]);
+	const setCompacting = useCallback((running: boolean) => model.setCompacting(running), [model]);
+	const resumeArchive = useCallback((holdId: string) => model.resumeArchive(holdId), [model]);
 	const reconcile = useCallback(() => model.reconcile(), [model]);
 	const readRecord = useCallback((options?: Parameters<SessionModel["readRecord"]>[0]) => model.readRecord(options), [model]);
 	const readStats = useCallback((signal?: AbortSignal) => model.readStats(signal), [model]);
 	const pluginProblemDraft = useCallback((snapshot: Parameters<SessionModel["pluginProblemDraft"]>[0]) => model.pluginProblemDraft(snapshot), [model]);
 	const pluginQuestionDraft = useCallback((snapshot: Parameters<SessionModel["pluginQuestionDraft"]>[0]) => model.pluginQuestionDraft(snapshot), [model]);
 	const dismissPluginQuestion = useCallback((occurrence: Parameters<SessionModel["dismissPluginQuestion"]>[0], questionId?: string) => model.dismissPluginQuestion(occurrence, questionId), [model]);
-	const adoptRecord = useCallback((record: LhMessage[]) => model.adoptRecord(record), [model]);
+	const adoptRecord = useCallback((...args: Parameters<SessionModel["adoptRecord"]>) => model.adoptRecord(...args), [model]);
 	const stop = useCallback(() => model.stop(), [model]);
 	const clearError = useCallback(() => model.clearError(), [model]);
 	const resumeStream = useCallback(() => void model.resumeStream(), [model]);
 
 	return {
+		archiveHold: state.archiveHold,
+		archiveDeliveryPending: state.archiveDeliveryPending,
+		importedMessageIds: state.importedMessageIds,
+		archiveError: state.archiveError,
+		archiveResuming: state.archiveResuming,
+		refresh: state.refresh,
+		verifiedMount: state.verifiedMount,
+		compacting: state.compacting,
+		setCompacting,
+		inputBlocked,
+		openingAllowed,
+		refreshRecord,
+		resumeArchive,
 		messages: state.messages,
 		activeMarkdownPartId: state.activeMarkdownPartId,
 		nativeMessages: state.nativeMessages,

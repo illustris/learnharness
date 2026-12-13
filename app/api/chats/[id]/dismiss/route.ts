@@ -21,13 +21,14 @@
  * the current saved occurrence, then park and abort the owner here.
  */
 import { assertPluginQuestionInputAllowed, ChatInputError, dismissAppends, parseDismissInput } from "@/src/core";
-import { abortTurn, emit, getChat, isTurnRunning, parkDismissal, stores, preparePluginQuestionDismissal, reconcilePluginQuestionCompatibility, withUser } from "@/src/server";
+import { abortTurn, archiveHeldResponse, emit, getChat, isTurnRunning, parkDismissal, stores, preparePluginQuestionDismissal, reconcilePluginQuestionCompatibility, withUser } from "@/src/server";
 
 async function POST_handler(req: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
 	const { id } = await ctx.params;
 	await reconcilePluginQuestionCompatibility(stores.chatStore, id);
 	let chat = getChat(id);
 	if (!chat) return Response.json({ error: "Unknown chat" }, { status: 404 });
+	if (chat.archive?.holdId) return archiveHeldResponse();
 
 	let input;
 	try {
@@ -45,6 +46,7 @@ async function POST_handler(req: Request, ctx: { params: Promise<{ id: string }>
 	// targets additionally require exact saved-occurrence authority below.
 	chat = getChat(id);
 	if (!chat) return Response.json({ error: "Unknown chat" }, { status: 404 });
+	if (chat.archive?.holdId) return archiveHeldResponse();
 
 	let appends;
 	try {

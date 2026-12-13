@@ -9,6 +9,7 @@ import { PdfBriefCard, ResearchBriefCard } from "@/components/artifacts/job-card
 import { VisualOutputCard } from "@/components/artifacts/visual-card";
 import { PluginWorkerCard } from "@/components/artifacts/plugin-worker-card";
 import { WorkerResultDetails } from "@/components/artifacts/worker-result-presentation";
+import { ImportedPartContext, useImportedPart } from "../imported-part-context";
 
 /**
  * The sub-agent result delivery card (contracts.ts "THE ASYNC PROTOCOL" §4).
@@ -31,7 +32,13 @@ import { WorkerResultDetails } from "@/components/artifacts/worker-result-presen
  */
 export function SubagentSteerCard({ message }: { message: LhViewMessage }) {
 	const artifactPart = message.parts.find((p) => p.type === "data-subagent-artifact");
-	const data = artifactPart?.data as SubagentArtifactData | undefined;
+	const imported = useImportedPart(artifactPart);
+	return <ImportedPartContext.Provider value={imported}>
+		<SteerBody message={message} data={artifactPart?.data as SubagentArtifactData | undefined} />
+	</ImportedPartContext.Provider>;
+}
+
+function SteerBody({ message, data }: { message: LhViewMessage; data?: SubagentArtifactData }) {
 	// The abort steer (2026-09 dock semantics): its message-type part is
 	// data-subagent-aborted (the custom-message scheme — the part, not
 	// metadata, is the marker) — a quiet chip, mirroring the complete-badge.

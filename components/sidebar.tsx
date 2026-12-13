@@ -24,7 +24,7 @@ import { NewFolderRow, SidebarFolderRow, SidebarFolderRule, SIDEBAR_COMPACT_ROW,
 import { useAppearance } from "@/components/settings/appearance";
 import { SourceDragRow } from "@/components/source-folder-tree";
 import { OverlayScrollArea } from "@/components/overlay-scroll";
-import { useServerEvent, useServerResync } from "@/components/server-events";
+import { useNotifyHub, useServerEvent, useServerResync } from "@/components/server-events";
 import type { ChatListItem } from "@/src/core";
 import { kbdEventForAction } from "@/src/core";
 import { notifySettingsSaved } from "@/components/settings-signal";
@@ -493,22 +493,21 @@ function SessionsSidebar() {
 	// The keyboard walk follows the visible session rows in tree order.
 	const shown = useMemo(() => rows?.flatMap((r) => r.type === "session" ? [r.session] : []) ?? null, [rows]);
 
-	const refreshInFlightRef = useRef(false);
+	const hub = useNotifyHub();
+	const listRequest = useRef<AbortController | null>(null);
 	const refresh = useCallback(async () => {
-		// In-flight coalesce (S6): event bursts may land several refresh
-		// calls at once — one fetch serves them all; anything newer arrives
-		// with the next event's fetch.
-		if (refreshInFlightRef.current) return;
-		refreshInFlightRef.current = true;
+		// A pre-import list read cannot satisfy a later invalidation.
+		listRequest.current?.abort();
+		const request = new AbortController();
+		listRequest.current = request;
 		try {
-			const res = await fetch("/api/chats", { cache: "no-store" });
+			const res = await fetch("/api/chats", { cache: "no-store", signal: request.signal });
+			if (!res.ok) throw new Error(String(res.status));
 			const d = (await res.json()) as { chats: ChatListItem[] };
-			setChats(d.chats);
+			if (!request.signal.aborted) setChats(d.chats);
 		} catch {
 			// a transient failure keeps the last snapshot
-			setChats((prev) => prev ?? []);
-		} finally {
-			refreshInFlightRef.current = false;
+			if (!request.signal.aborted) setChats((prev) => prev ?? []);
 		}
 	}, []);
 
@@ -577,9 +576,13 @@ function SessionsSidebar() {
 	useServerEvent("turn-started", scheduleEventRefresh);
 	useServerEvent("turn-settled", scheduleEventRefresh);
 	useServerEvent("compaction-changed", scheduleEventRefresh);
-	useServerResync(() => void refreshRef.current());
+	useServerResync(() => {
+		clearTimeout(eventDebounceRef.current);
+		void refreshRef.current();
+	});
 	useEffect(
 		() => () => {
+			listRequest.current?.abort();
 			if (eventDebounceRef.current) clearTimeout(eventDebounceRef.current);
 		},
 		[],
@@ -645,18 +648,20 @@ function SessionsSidebar() {
 		setRenamingId(null);
 		const t = next.trim();
 		if (t === "") return;
+		const revision = hub?.revision();
 		try {
 			const res = await fetch(`/api/chats/${id}`, {
 				method: "PUT",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ title: t }),
 			});
+			if (revision?.aborted) return;
 			if (!res.ok) throw new Error(`rename failed: ${res.status}`);
 			window.dispatchEvent(new CustomEvent("lh:chat-renamed", { detail: { id, title: t } }));
 		} catch (err) {
 			console.error("rename failed:", err); // keep the old title
 		}
-	}, []);
+	}, [hub]);
 
 	// Delete success: patch the list instantly (the poll is the backstop),
 	// navigate home if the open session died (the chat view unmounts —

@@ -5,7 +5,7 @@ import {
 	FACTORY_SETTINGS, sanitizeDictationSettings, sanitizeUserSettings, isDictationEngineId,
 	type DictationEngineId, type DictationLanguage, type DictationSettings, type UserSettings,
 } from "@/src/core";
-import { notifySettingsSaved, onSettingsSaved } from "@/components/settings-signal";
+import { notifySettingsSaved, onSettingsSaved, settingsRevision } from "@/components/settings-signal";
 
 export type DictationRunConfig = Required<DictationSettings>;
 const resolve = (section: DictationSettings): DictationRunConfig => ({ ...FACTORY_SETTINGS.dictation, ...section });
@@ -26,7 +26,10 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 	};
 
 	function loadConfig(refresh = false, preserveSaveError = false): Promise<DictationRunConfig> {
-		if (writing) return refresh ? writing.then(() => loadConfig(true, preserveSaveError)) : getConfig();
+		if (writing) {
+			if (refresh) { revision++; needsRead = true; }
+			return getConfig();
+		}
 		if (reading && !refresh) return reading;
 		if (!refresh && !needsRead && snapshot.section !== undefined) return Promise.resolve(resolve(snapshot.section));
 		const version = ++revision;
@@ -62,7 +65,7 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 		if (writing || snapshot.section === undefined) return Promise.resolve(false);
 		const desired = sanitizeDictationSettings({ ...snapshot.section, ...patch });
 		const changesRouting = Object.keys(patch).some(key => key !== "language");
-		revision++;
+		const version = ++revision;
 		reading = null;
 		writing = Promise.resolve().then(async () => {
 			try {
@@ -72,6 +75,7 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 				});
 				if (!res.ok) throw new Error();
 				const body = await res.json() as { settings: UserSettings };
+				if (version !== revision) return false;
 				const confirmed = body.settings?.dictation;
 				if (!confirmed || JSON.stringify(sanitizeDictationSettings(confirmed as Record<string, unknown>)) !== JSON.stringify(desired)) throw new Error();
 				needsRead = false;
@@ -80,6 +84,7 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 				saved();
 				return true;
 			} catch {
+				if (version !== revision) return false;
 				if (changesRouting) unconfirmedSelection = true;
 				publish({ error: "Could not save dictation settings. Try again." });
 				return false;
@@ -132,14 +137,22 @@ const store = createDictationLanguageStore((...args) => fetch(...args), () => {
 });
 let readers = 0;
 let stopSignals: (() => void) | undefined;
+let lastRevision = 0;
 
 function subscribe(listener: () => void) {
 	const off = store.subscribe(listener);
 	if (readers++ === 0) {
 		stopSignals = onSettingsSaved((section) => {
-			if ((section === "dictation" && !announcingSave) || section === "keys") void store.loadConfig(true).catch(() => {});
+			if (section !== "dictation" && section !== "keys") return;
+			lastRevision = settingsRevision(section);
+			if (!announcingSave) void store.loadConfig(true).catch(() => {});
 		});
-		void store.getConfig().catch(() => {});
+		// Reuse a confirmed language across navigation unless an import or
+		// reconnect invalidated it while no dictation control was mounted.
+		const revision = settingsRevision("dictation") + settingsRevision("keys");
+		const missed = revision !== lastRevision;
+		lastRevision = revision;
+		void (missed ? store.loadConfig(true) : store.getConfig()).catch(() => {});
 	}
 	return () => { off(); if (--readers === 0) { stopSignals?.(); stopSignals = undefined; } };
 }

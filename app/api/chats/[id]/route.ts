@@ -1,5 +1,5 @@
-import { compactionInFlight, deleteChatSession, getChat, isTurnRunning, sessionCoverage, sessionCost, stores, turnFailure, type ChatDeleteMode, pluginQuestionAvailabilityOf, reconcilePluginQuestionCompatibility, type QuestionTypeResolver, getPluginQuestionTypeResolver, getPluginHost, pluginProblemAvailabilityOf, type ProblemTypeResolver, projectNativePoseMessages, sideChats, withUser } from "@/src/server";
-import { pendingPluginQuestionOf, activeProblemOf } from "@/src/core";
+import { archivePresentation, compactionInFlight, deleteChatSession, getChat, isTurnRunning, sessionCoverage, sessionCost, stores, turnFailure, type ChatDeleteMode, pluginQuestionAvailabilityOf, reconcilePluginQuestionCompatibility, type QuestionTypeResolver, getPluginHost, pluginProblemAvailabilityOf, type ProblemTypeResolver, projectNativePoseMessages, sideChats, withUser } from "@/src/server";
+import { pendingPluginQuestionOf, activeProblemOf, activeProblemOccurrenceOf, importedPluginProblem } from "@/src/core";
 
 async function GET_handler(req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const { id } = await params;
@@ -13,15 +13,19 @@ async function GET_handler(req: Request, { params }: { params: Promise<{ id: str
 	let chat = getChat(id);
 	if (!chat) return Response.json({ error: "Not found" }, { status: 404 });
 	let questionResolver: QuestionTypeResolver | undefined;
-	if (pendingPluginQuestionOf(projectNativePoseMessages(chat))) {
-		try { questionResolver = await getPluginQuestionTypeResolver(); } catch { /* unavailable fallback */ }
-		// No awaited plugin startup may separate this read from the response projection.
-		chat = getChat(id);
-		if (!chat) return Response.json({ error: "Not found" }, { status: 404 });
-	}
 	let problemResolver: ProblemTypeResolver | undefined;
-	if (activeProblemOf(projectNativePoseMessages(chat))?.pluginProblem) {
-		try { problemResolver = (await getPluginHost()).resolveProblemType; } catch { /* unavailable fallback */ }
+	const messages = projectNativePoseMessages(chat);
+	const question = pendingPluginQuestionOf(messages);
+	const problem = activeProblemOf(messages)?.pluginProblem && activeProblemOccurrenceOf(messages);
+	const localQuestion = question && !chat.archive?.importedMessageIds.includes(question.occurrence.messageId);
+	const localProblem = problem && !(chat.archive && importedPluginProblem(messages, problem, chat.archive.importedMessageIds));
+	if (!chat.archive?.holdId && (localQuestion || localProblem)) {
+		try {
+			const host = await getPluginHost();
+			if (localQuestion) questionResolver = host.resolveQuestionType;
+			if (localProblem) problemResolver = host.resolveProblemType;
+		} catch { /* unavailable fallback */ }
+		// Recheck provenance on the canonical record after host startup.
 		chat = getChat(id);
 		if (!chat) return Response.json({ error: "Not found" }, { status: 404 });
 	}
@@ -37,12 +41,14 @@ async function GET_handler(req: Request, { params }: { params: Promise<{ id: str
 	// (core/view.ts projectView). turnInFlight lets a returning client
 	// re-attach to a running turn; coverage is the chat view's ring meter.
 	// Snapshot bytes have a session-scoped endpoint; do not resend the whole image pool on every poll.
-	const { imageSnapshots: _imageSnapshots, antigravityResume: _nativeSession, ...record } = chat;
+	const { imageSnapshots: _imageSnapshots, antigravityResume: _nativeSession, archive: _archive, ...record } = chat;
 	const projected = { ...record, messages: projectNativePoseMessages(chat), ...(record.sideChats ? { sideChats: sideChats.projectThreads(chat) } : {}) };
+	const availability = { messages: projected.messages, archive: chat.archive };
 	return Response.json({
 		...projected,
-		pluginQuestionAvailability: pluginQuestionAvailabilityOf(projected, questionResolver),
-		pluginProblemAvailability: pluginProblemAvailabilityOf(projected, problemResolver),
+		...archivePresentation(chat),
+		pluginQuestionAvailability: pluginQuestionAvailabilityOf(availability, questionResolver),
+		pluginProblemAvailability: pluginProblemAvailabilityOf(availability, problemResolver),
 		pricing: sessionCost(chat),
 		turnInFlight: isTurnRunning(id),
 		// Also reaches idle views that missed the failing turn's stream.

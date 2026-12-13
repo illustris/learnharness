@@ -54,8 +54,8 @@
  * zoom threshold), and the cluster-labels checkbox. (The supports-edge
  * draw toggle + thickness slider died with supports edges themselves —
  * chains-primary, 2026-09-30.) SERVER-persisted
- * (data/render-settings.json via /api/graph/render-settings): loaded
- * once after mount, saved debounced on every user change — one source
+ * (data/render-settings.json via /api/graph/render-settings): loaded on
+ * mount and resync, saved debounced on every user change - one source
  * of truth shared by every browser. The label-zoom slider is log-scaled
  * (its useful band 0.25–0.5 sits mid-slider, not crammed at the left)
  * and displays normalized units where the default 0.5 reads as "1×".
@@ -80,6 +80,7 @@ import { usePopoverDismiss } from "@/components/popover-dismiss";
 import { INTERACTION_LAYER_Z_BASE } from "@/components/host-dialog";
 import { useActivity } from "@/components/activity-dock";
 import { useServerEvent, useServerResync } from "@/components/server-events";
+import { useGraphRenderSettings } from "./graph-render-settings";
 import { MenuShell } from "@/components/menu-shell.tsx";
 import { useInteractionLayers } from "@/components/interaction-layers";
 import { isInteractionScopeEligible } from "@/components/plugin-input-focus";
@@ -95,7 +96,6 @@ import {
 	DEPTH_BASE_RADIUS_RANGE,
 	DEPTH_SPACING_RANGE,
 	DEPTH_STRENGTH_RANGE,
-	DEFAULT_RENDER_SETTINGS,
 	EDGE_WIDTH_LADDER,
 	GRAVITY_RANGE,
 	LABEL_SIZE_LADDER,
@@ -114,7 +114,6 @@ import {
 	fromOffSliderPosition,
 	fromSliderPosition,
 	labelZoomDisplay,
-	sanitizeRenderSettings,
 	toOffSliderPosition,
 	toSliderPosition,
 } from "@/src/core";
@@ -549,10 +548,10 @@ function GraphSettingsControl({
 								<input
 									type="checkbox"
 									checked={settings.regions.enabled}
-									onChange={(e) =>
+									onChange={({ target: { checked } }) =>
 										changeSettings((cur) => ({
 											...cur,
-											regions: { ...cur.regions, enabled: e.target.checked },
+											regions: { ...cur.regions, enabled: checked },
 										}))}
 										className="accent-primary"
 								/>
@@ -616,7 +615,7 @@ function GraphSettingsControl({
 								<input
 									type="checkbox"
 									checked={settings.clusterLabels}
-									onChange={(e) => changeSettings((cur) => ({ ...cur, clusterLabels: e.target.checked }))}
+									onChange={({ target: { checked } }) => changeSettings((cur) => ({ ...cur, clusterLabels: checked }))}
 									className="accent-primary"
 								/>
 							</label>
@@ -977,8 +976,8 @@ export function GraphView({
 	const canvasRef = useRef<HTMLCanvasElement | null>(null);
 	const cardRef = useRef<HTMLDivElement | null>(null);
 	const { resolvedMode, colors } = useAppearance();
-	const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(null);
-	// Until the first successful /api/graph answer, the graph is unknown, not empty.
+	const [loaded, setLoaded] = useState<{ snapshot: GraphSnapshot; signal: AbortSignal } | null>(null);
+	const snapshot = loaded?.snapshot ?? null;
 	const [loadFailed, setLoadFailed] = useState(false);
 	const [selected, setSelected] = useState<Selection | null>(null);
 	// The latest snapshot for the renderer's click callbacks (they are
@@ -990,65 +989,9 @@ export function GraphView({
 	const [query, setQuery] = useState("");
 	// Surface-scoped Find: the chains overlay owns it while open.
 	const searchInputRef = useRef<HTMLInputElement>(null);
-	// Render settings: SERVER-persisted (data/render-settings.json via
-	// /api/graph/render-settings) — sizes AND the region/physics sections
-	// (user-facing since 2026-09-13; the dev-session era is over). Loaded
-	// once after mount; every user change saves back, debounced. Defaults
-	// render until the load resolves — a fraction of a second at worst.
-	const [settings, setSettings] = useState<GraphRenderSettings>(DEFAULT_RENDER_SETTINGS);
-	// The two nested sections, unpacked for the renderer feed effects
-	// below (same names the old session state had).
+	const { settings, changeSettings } = useGraphRenderSettings();
 	const regionTuning = settings.regions;
 	const physicsTuning = settings.physics;
-	const settingsRef = useRef(settings);
-	settingsRef.current = settings;
-	// True once the user has moved a control this mount: the server copy
-	// must never clobber a (possibly newer) local change.
-	const userTouched = useRef(false);
-	// True once the initial GET settled — saves are held back until then,
-	// so merely mounting never PUTs defaults over the server copy.
-	const serverLoaded = useRef(false);
-	const savePending = useRef(false);
-	const changeSettings = (update: (cur: RenderSettings) => RenderSettings) => {
-		userTouched.current = true;
-		setSettings(update);
-	};
-	const saveToServer = (s: RenderSettings) => {
-		fetch("/api/graph/render-settings", {
-			method: "PUT",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify(s),
-		}).catch((err) => console.error("[graph] settings save failed:", err));
-	};
-	useEffect(() => {
-		fetch("/api/graph/render-settings")
-			.then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
-			.then((raw) => {
-				// Apply only if the user hasn't already moved a slider —
-				// if they outran the network, their change wins.
-				if (raw !== null && !userTouched.current) setSettings(sanitizeRenderSettings(raw));
-			})
-			.catch(() => {
-				// server unreachable → in-memory defaults keep working
-			})
-			.finally(() => {
-				serverLoaded.current = true;
-				// A change made during the fetch was held back — send now.
-				if (savePending.current) {
-					savePending.current = false;
-					saveToServer(settingsRef.current);
-				}
-			});
-	}, []);
-	useEffect(() => {
-		if (!userTouched.current) return; // mount-run / server-apply: no save
-		if (!serverLoaded.current) {
-			savePending.current = true; // hold until the GET settles
-			return;
-		}
-		const id = setTimeout(() => saveToServer(settings), 400);
-		return () => clearTimeout(id);
-	}, [settings]);
 
 	// The renderer instance lives across snapshot refetches and settings
 	// changes (its camera is never reset by either); `posRef` carries the
@@ -1084,9 +1027,34 @@ export function GraphView({
 	const visibleIds = useMemo(() => snapshot ? graphVisibleIds(snapshot, query, folderVisibleIds) : new Set<string>(),
 		[snapshot, query, folderVisibleIds]);
 
-	// Fetch the derived graph. Re-runs when a background pipeline run
-	// finishes (refreshTick) — its merges just landed in the ledger.
-	const [refreshTick, setRefreshTick] = useState(0);
+	// The signal travels with the snapshot all the way to the canvas. An
+	// old drag can settle while the replacement graph is still in transit.
+	const graphRequest = useRef<AbortController | null>(null);
+	const drawnGraph = useRef<AbortSignal | undefined>(undefined);
+	const refreshGraph = useCallback(async () => {
+		graphRequest.current?.abort();
+		const request = new AbortController();
+		graphRequest.current = request;
+		const { signal } = request;
+		try {
+			const response = await fetch("/api/graph", { cache: "no-store", signal });
+			if (!response.ok) throw new Error(String(response.status));
+			const data = await response.json() as GraphSnapshot;
+			if (signal.aborted) return;
+			setLoaded({ snapshot: data, signal });
+			setLoadFailed(false);
+			setSelected(previous => {
+				if (!previous) return null;
+				const node = data.nodes.find(n => n.id === previous.node.id);
+				return node ? { ...previous, node, sourceIds: data.nodeSessions[node.id] ?? [] } : null;
+			});
+		} catch (error) {
+			if (!signal.aborted) {
+				console.error("[graph] fetch failed:", error);
+				setLoadFailed(true);
+			}
+		}
+	}, []);
 	// The chain table overlay (chains-overlay plan, 2026-09-29) —
 	// component-local: a browsing surface, not graph state.
 	const [chainsOpen, setChainsOpen] = useState(false);
@@ -1103,23 +1071,9 @@ export function GraphView({
 		if (chainSelectOpen) setChainsOpen(true);
 	}, [chainSelectOpen]);
 	useEffect(() => {
-		let cancelled = false;
-		fetch("/api/graph")
-			.then((res) => {
-				if (!res.ok) throw new Error(`Graph request failed (${res.status})`);
-				return res.json() as Promise<GraphSnapshot>;
-			})
-			.then((data) => {
-				if (!cancelled) { setSnapshot(data); setLoadFailed(false); }
-			})
-			.catch((err) => {
-				console.error("[graph] fetch failed:", err);
-				if (!cancelled) setLoadFailed(true);
-			});
-		return () => {
-			cancelled = true;
-		};
-	}, [refreshTick]);
+		void refreshGraph();
+		return () => graphRequest.current?.abort();
+	}, [refreshGraph]);
 
 	// Notes import (the format-agnostic front door): file picker → POST
 	// /api/graph/import; the runs surface in the status chips below, and the
@@ -1153,17 +1107,22 @@ export function GraphView({
 	// prevent — a chunk's row leaving IS its merge landing).
 	const [pipelineRuns, setPipelineRuns] = useState<{ id: string; chatId: string; title: string; phase: string; startedAt: number }[]>([]);
 	const rowIdsRef = useRef<Set<string>>(new Set());
+	const statusRequest = useRef<AbortController | null>(null);
 	const readPipelineStatus = useCallback(() => {
-		fetch("/api/graph/status")
-			.then((res) => res.json() as Promise<{ runs: typeof pipelineRuns }>)
+		statusRequest.current?.abort();
+		const request = new AbortController();
+		statusRequest.current = request;
+		fetch("/api/graph/status", { signal: request.signal, cache: "no-store" })
+			.then(res => res.ok ? res.json() as Promise<{ runs: typeof pipelineRuns }> : Promise.reject())
 			.then(({ runs }) => {
+				if (request.signal.aborted) return;
 				setPipelineRuns(runs);
 				const ids = new Set(runs.map((r) => r.id));
-				if ([...rowIdsRef.current].some((id) => !ids.has(id))) setRefreshTick((t) => t + 1);
+				if ([...rowIdsRef.current].some((id) => !ids.has(id))) void refreshGraph();
 				rowIdsRef.current = ids;
 			})
 			.catch(() => {}); // status is cosmetic — never surface read errors
-	}, []);
+	}, [refreshGraph]);
 	// PUSH (S7, 2026-10-02): the standing 2s poll is RETIRED — the
 	// extraction registry announces every phase transition and every
 	// finish (activity-changed), so each read lands exactly when truth
@@ -1179,10 +1138,10 @@ export function GraphView({
 			readPipelineStatus();
 		}, 250);
 	});
-	useServerResync(() => readPipelineStatus());
 	useEffect(() => {
 		readPipelineStatus();
 		return () => {
+			statusRequest.current?.abort();
 			if (statusDebounceRef.current) clearTimeout(statusDebounceRef.current);
 		};
 	}, [readPipelineStatus]);
@@ -1195,15 +1154,26 @@ export function GraphView({
 	// without a manual reload. Best-effort: a fetch failure never blocks
 	// the view — the pill just stays on its last numbers.
 	const [costs, setCosts] = useState<GraphCostSummary | null>(null);
+	const costsRequest = useRef<AbortController | null>(null);
 	const refreshCosts = useCallback(() => {
-		fetch("/api/graph/costs")
-			.then((res) => res.json() as Promise<GraphCostSummary>)
-			.then(setCosts)
+		costsRequest.current?.abort();
+		const request = new AbortController();
+		costsRequest.current = request;
+		fetch("/api/graph/costs", { signal: request.signal, cache: "no-store" })
+			.then(res => res.ok ? res.json() as Promise<GraphCostSummary> : Promise.reject())
+			.then(data => { if (!request.signal.aborted) setCosts(data); })
 			.catch(() => {});
 	}, []);
 	useEffect(() => {
 		refreshCosts();
+		return () => costsRequest.current?.abort();
 	}, [refreshCosts]);
+	useServerResync(() => {
+		clearTimeout(statusDebounceRef.current);
+		void refreshGraph();
+		refreshCosts();
+		readPipelineStatus();
+	});
 	// The same disappearance rule as the snapshot refresh (owner
 	// 2026-09-28): usage persists per JOB (per-chunk jobs), so costs refresh
 	// per job row — not only when the whole feed drains.
@@ -1223,12 +1193,12 @@ export function GraphView({
 	   is free. */
 	useEffect(() => {
 		const onRevision = () => {
-			setRefreshTick((t) => t + 1);
+			void refreshGraph();
 			refreshCosts();
 		};
 		window.addEventListener("lh:graph-revision", onRevision);
 		return () => window.removeEventListener("lh:graph-revision", onRevision);
-	}, [refreshCosts]);
+	}, [refreshGraph, refreshCosts]);
 
 	/* Live rename labels (rename-shuffle fix, 2026-09-23): a session
 	   rename anywhere (sidebar inline row, chat header) announces itself
@@ -1404,11 +1374,13 @@ export function GraphView({
 				// Live physics settled: persist the new rest state. Fire-and-
 				// forget — the next snapshot fetch carries the ledger anyway.
 				onCommit: (positions) => {
+					const signal = drawnGraph.current;
+					if (!signal || signal.aborted) return;
 					void fetch("/api/graph/positions", {
-						method: "PUT",
+						method: "PUT", signal,
 						headers: { "Content-Type": "application/json" },
 						body: JSON.stringify(positions),
-					}).catch((err) => console.error("[graph] positions commit failed", err));
+					}).catch(err => { if (!signal.aborted) console.error("[graph] positions commit failed", err); });
 				},
 			},
 			initialCamera,
@@ -1463,7 +1435,8 @@ export function GraphView({
 			// Match the app typography (Geist via the body's stack).
 			fontFamily: getComputedStyle(document.body).fontFamily,
 		});
-	}, [snapshot, isEmpty, resolvedMode, colors]);
+		drawnGraph.current = loaded?.signal;
+	}, [snapshot, loaded, isEmpty, resolvedMode, colors]);
 
 	// Feed #2 — settings: just marks the frame dirty. No rebuild, no
 	// re-layout, no camera touch (the whole point of the new renderer).

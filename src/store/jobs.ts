@@ -1,3 +1,4 @@
+import { assertWorkspaceWrite } from "../core/workspace-use.ts";
 /**
  * JobStore — the fs JSON adapter: one file per background sub-agent job in
  * data/jobs/ (contracts.ts "THE ASYNC PROTOCOL"). Keyed by toolCallId for
@@ -115,6 +116,7 @@ function deleteJobsForChat(chatId: string): number {
 	let removed = 0;
 	for (const job of listJobs(chatId)) {
 		try {
+			assertWorkspaceWrite();
 			fs.unlinkSync(jobFile(job.id));
 			removeLeftoverTemps(jobFile(job.id));
 			removed++;

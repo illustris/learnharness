@@ -20,6 +20,7 @@ import type { ServerEvent, ServerEventListener, ServerEventType, ServerEvents } 
 
 interface LhEventBusGlobal {
 	__lhEventBus?: Set<ServerEventListener>;
+	__lhEventListenerUser?: WeakMap<ServerEventListener, string | undefined>;
 }
 
 /** The shared listener set — globalThis-backed so every Next module entry
@@ -30,9 +31,9 @@ function listeners(): Set<ServerEventListener> {
 	return (g.__lhEventBus ??= new Set());
 }
 
-/** The user each listener belongs to (captured when it subscribed), or
- *  undefined for a listener that subscribed outside any user scope. */
-const listenerUser = new WeakMap<ServerEventListener, string | undefined>();
+/** The SSE route and an emitter can be separate Next bundles. Listener
+ * ownership must share the same lifetime and scope as the listener set. */
+const listenerUser = ((globalThis as typeof globalThis & LhEventBusGlobal).__lhEventListenerUser ??= new WeakMap());
 
 /** The user whose events apply right now (the shared hosted-only rule). */
 function eventUser(): string | undefined {

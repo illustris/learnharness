@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { claimWorkspaceUse } from "../../core/workspace-use.ts";
 import type { Agent, AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
 import { ToolCallIdUniquifier } from "./call-ids.ts";
 import type { ChatGPTRequestCycle } from "../../agent/chatgpt-request-cycle.ts";
@@ -247,7 +249,14 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 		}
 	};
 
-	const handle = (event: AgentEvent) => {
+	const settle = () => {
+		if (settled) return;
+		try { settleWith(); }
+		finally { closeAll(); }
+	};
+	// A provider may notify from outside the launching request. Settlement
+	// (including every child it starts) belongs to the original user/lease.
+	const handle = AsyncLocalStorage.bind((event: AgentEvent) => {
 		if (settled) return;
 		// THE LACAN FIX: ids uniquify HERE, before any view — the one seam
 		// every consumer downstream shares. No uniquifier → verbatim.
@@ -266,14 +275,29 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 		}
 		if (event.type === "agent_end") {
 			// Persist/report before the terminal closes every view to new frames.
-			settleWith();
-			closeAll();
+			settle();
 		}
-	};
-	requestCycle?.bindRelease(handle);
-	agent.subscribe((event) => {
-		if (!requestCycle?.hold(event)) handle(event);
 	});
+
+	// Views and even agent_end can finish before continue() unwinds.
+	const releaseWorkspace = claimWorkspaceUse();
+	let unbind: (() => void) | undefined;
+	let unsubscribe: (() => void) | undefined;
+	const release = () => {
+		try {
+			unbind?.();
+			unsubscribe?.();
+		} finally { releaseWorkspace(); }
+	};
+	try {
+		unbind = requestCycle?.bindRelease(handle);
+		unsubscribe = agent.subscribe((event) => {
+			if (!requestCycle?.hold(event)) handle(event);
+		});
+	} catch (error) {
+		release();
+		throw error;
+	}
 
 	void (async () => {
 		try {
@@ -291,6 +315,8 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 				}
 			} while (!sawAbort);
 		} catch (err) {
+			// Even a synchronous beforeCycle failure must follow handle registration.
+			await Promise.resolve();
 			// A loop-level failure (not a provider error — those ride the
 			// stream as stopReason "error"): surface, close, persist. If the
 			// agent already settled (agent_end reached before the throw),
@@ -302,10 +328,11 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 			console.error("[turn] agent loop failed:", err);
 			reportedErrorText = onError?.(err) ?? "An error occurred.";
 			send({ type: "error", errorText: reportedErrorText });
-			settleWith();
-			closeAll();
+		} finally {
+			try { settle(); } // loop failure or abort without a native terminal
+			finally { release(); }
 		}
-	})();
+	})().catch((error) => console.error("[turn] loop cleanup failed:", error));
 
 	return {
 		subscribe() {

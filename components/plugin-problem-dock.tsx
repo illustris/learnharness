@@ -13,6 +13,7 @@ import { isInteractionScopeEligible } from "./plugin-input-focus";
 import { useEditorWidthPreference, type EditorWidthPreference } from "./plugin-editor-width";
 import { finishDictation } from "./dictation";
 import type { PreparePluginProblemSubmission } from "./plugin-submission-adapters";
+import { useImportedPart } from "./imported-part-context";
 
 export function problemMountContext(snapshot: PluginProblemSnapshot, chatId: string, signal: AbortSignal): PluginProblemMountContext {
   return Object.freeze({ chatId, problemId: snapshot.problemId, contractVersion: snapshot.contractVersion,
@@ -29,12 +30,13 @@ export interface PluginProblemDockProps {
 }
 /** Native practice chrome with one alternative editor; no second problem lifecycle. */
 export function PluginProblemDockContent(props: PluginProblemDockProps & { registration?: ProblemRendererRegistration; widthPreference?: EditorWidthPreference }) {
-  const { snapshot, occurrence, chatId, draft, expanded, ready, available, reconciliation, registration } = props;
+  const { snapshot, occurrence, chatId, draft, expanded, ready, available, reconciliation } = props;
+  const registration = useImportedPart() ? undefined : props.registration;
   const controller = useOptionalInteractionLayers();
   const root = useRef<HTMLDivElement>(null), editor = useRef<HTMLDivElement>(null);
   const lease = useRef<ProblemEditorLease | null>(null), owner = useRef(registration);
   const key = `${snapshot.problemId}:${pluginQuestionOccurrenceKey(occurrence)}`, ownerKey = useRef(key);
-  const current = useRef({ ...props, key }); current.current = { ...props, key };
+  const current = useRef({ ...props, key, registration }); current.current = { ...props, key, registration };
   const [failed, setFailed] = useState(false), [submitting, setSubmitting] = useState(false);
   const [, render] = useReducer(value => value + 1, 0);
   const latch = useRef(false), thinkingRevision = useRef(0);

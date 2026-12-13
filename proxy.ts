@@ -32,7 +32,7 @@ const PUBLIC_PATHS: Record<string, true> = {
 	"/api/auth/logout": true,
 };
 
-const noStore = { "Cache-Control": "no-store" };
+const noStore = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 
 function unauthorized(request: NextRequest, path: string): NextResponse {
 	if (path === "/api" || path.startsWith("/api/")) {

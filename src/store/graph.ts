@@ -32,10 +32,12 @@
  * sync fs, no framework.
  */
 
+import { assertWorkspaceWrite } from "../core/workspace-use.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ledgerFiles, positionsFile, sourcesFile } from "../../config.ts";
 import { assertGraphFormat, ensureGraphFormat } from "./graph-format.ts";
+import { isCheckpoint, isCoverageEntry, isGraphChain, isGraphNode, isNotesSource, isPosition, isRecord } from "./graph-guards.ts";
 import { removeLeftoverTemps, writeFileAtomicSync } from "./atomic-write.ts";
 import type {
 	GraphChain,
@@ -43,7 +45,6 @@ import type {
 	ExtractionRunUsage,
 	NotesSource,
 	Position,
-	ProvenancePoint,
 	CoverageEntry,
 	SessionCheckpoint,
 } from "../core/contracts.ts";
@@ -52,6 +53,7 @@ import type { GraphStore } from "../core/ports.ts";
 // ─── JSONL primitives ────────────────────────────────────────────────────────
 
 function appendLine<T>(file: string, record: T): void {
+	assertWorkspaceWrite();
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	ensureGraphFormat(); // the lazy format stamp (graph-format.ts)
 	fs.appendFileSync(file, `${JSON.stringify(record)}\n`, "utf-8");
@@ -78,54 +80,11 @@ function readRawLines(file: string): unknown[] {
 	return out;
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-	return typeof v === "object" && v !== null;
-}
-
-const isString = (v: unknown): v is string => typeof v === "string";
-
 /** Strict shape guards — anything not matching a W4 ledger shape is skipped. */
 function readValid<T>(file: string, isValid: (v: unknown) => v is T): T[] {
 	assertGraphFormat(); // honest refusal on a newer-stamped data dir
 	return readRawLines(file).filter(isValid);
 }
-
-/** Provenance points are (chatId, messageId) pairs — message-granular. */
-const isProvenancePoint = (v: unknown): v is ProvenancePoint =>
-	isRecord(v) && isString(v.chatId) && isString(v.messageId);
-
-
-const isGraphNode = (v: unknown): v is GraphNode =>
-	isRecord(v) &&
-	isString(v.id) &&
-	isString(v.name) &&
-	isString(v.statement) &&
-	Array.isArray(v.aliases) &&
-	v.aliases.every(isString) &&
-	isString(v.createdAt) &&
-	Array.isArray(v.provenance) &&
-	v.provenance.every(isProvenancePoint);
-
-/** A chain line: premises ≥ 1 (a chain IS an argument — bare propositions
- *  ride the node ledger alone), every member a string, conclusion a string.
- *  Endpoint EXISTENCE is the derivation's concern (it drops dangling
- *  chains); the store only shapes. */
-const isGraphChain = (v: unknown): v is GraphChain =>
-	isRecord(v) &&
-	isString(v.id) &&
-	Array.isArray(v.premises) &&
-	v.premises.length > 0 &&
-	v.premises.every(isString) &&
-	isString(v.conclusion) &&
-	Array.isArray(v.provenance) &&
-	v.provenance.every(isProvenancePoint) &&
-	isString(v.createdAt);
-
-const isCheckpoint = (v: unknown): v is SessionCheckpoint =>
-	isRecord(v) && isString(v.chatId) && isString(v.foldedAt);
-
-const isCoverageEntry = (v: unknown): v is CoverageEntry =>
-	isRecord(v) && isString(v.chatId) && isString(v.fp) && typeof v.tokens === "number" && isString(v.foldedAt);
 
 // ─── the port implementation ────────────────────────────────────────────────
 
@@ -263,9 +222,6 @@ function writePositionMap(positions: Record<string, Position>): void {
 	writeFileAtomicSync(positionsFile(), JSON.stringify({ positions, updatedAt: new Date().toISOString() }, null, "\t"));
 }
 
-const isPosition = (v: unknown): v is Position =>
-	isRecord(v) && typeof v.x === "number" && Number.isFinite(v.x) && typeof v.y === "number" && Number.isFinite(v.y);
-
 /** sources.json — { id: NotesSource }. Read-modify-write, NOT append-only:
  *  the usage log lives inside the record (like a chat's JSON file). */
 function readSourceMap(): Record<string, NotesSource> {
@@ -313,6 +269,3 @@ function writeSourceMap(map: Record<string, NotesSource>): void {
 		}
 	}
 }
-
-const isNotesSource = (v: unknown): v is NotesSource =>
-	isRecord(v) && isString(v.id) && isString(v.filePath) && isString(v.importedAt);

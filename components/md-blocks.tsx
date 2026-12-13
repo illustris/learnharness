@@ -42,6 +42,7 @@ import { blurAfterPointerClick } from "@/components/focus-hygiene";
 import { chartSize, useChartFont, useSessionMermaid } from "@/components/session-overlay";
 import { Hint } from "@/components/ui/hint";
 import { BUILTIN_MERMAID_LANGUAGE, PluginCodeBlock } from "@/components/plugin-renderers";
+import { useImportedPart } from "./imported-part-context";
 
 /** Local rendering profile for host-mounted, display-only Markdown. Ordinary
  * transcript rendering (including SSR/static Streamdown) stays interactive. */
@@ -239,6 +240,7 @@ function MermaidInline({ chart, getSource }: { chart: string; getSource: () => s
  *  (data-streamdown="code-block"…). */
 export function MarkdownCode(props: ComponentProps<"code"> & ExtraProps & { passive?: boolean }) {
 	const displayOnly = useContext(MarkdownDisplayOnlyContext);
+	const imported = useImportedPart();
 	const incomplete = useIsCodeFenceIncomplete();
 	const { children, className, node, passive, ...rest } = props;
 
@@ -254,6 +256,8 @@ export function MarkdownCode(props: ComponentProps<"code"> & ExtraProps & { pass
 	const language = /language-([^\s]+)/.exec(className ?? "")?.[1] ?? "";
 	const meta = (node?.properties?.metastring as string | undefined) ?? "";
 	const source = codeSource(children);
+	// Do not dispatch or interpret archive fences, including built-in diagrams.
+	if (imported) return <pre data-testid="md-code" className="my-3 overflow-auto rounded-md bg-muted p-3 text-sm"><code>{source}</code></pre>;
 	const getFence = () => fencedMarkdown(language, meta, source);
 
 	// Remote documents use the same code presentation but never dispatch

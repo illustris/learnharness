@@ -149,8 +149,10 @@ export function ActivityProvider({ children }: { children: React.ReactNode }) {
 	};
 	useServerEvent("activity-changed", scheduleAnnouncedFetch);
 	useServerEvent("jobs-changed", scheduleAnnouncedFetch);
-	// Reconnect catch-up: events missed while the channel was down.
-	useServerResync(() => refreshRef.current());
+	useServerResync(() => {
+		clearTimeout(debounceRef.current);
+		refreshRef.current();
+	});
 
 	// The visibility nudge: returning to the tab refetches immediately —
 	// anything missed while hidden lands at once.

@@ -77,3 +77,13 @@ test("headless browser-service spawn keeps its turbopackIgnore opt-out", () => {
 	assert.equal(spawns.length, 1);
 	assert.match(text.slice(spawns[0]!.expression.end, spawns[0]!.arguments[0]!.getStart(file)), /\/\*\s*turbopackIgnore:\s*true\s*\*\//);
 });
+
+test("archive inventory and staging paths never become deployment assets", () => {
+	for (const layer of ["store", "server"]) {
+		const dir = `src/${layer}/learning-archives`;
+		for (const name of fs.readdirSync(new URL(`../${dir}`, import.meta.url)).filter(n => n.endsWith(".ts"))) {
+			const { file, calls, ignored } = paths(`${dir}/${name}`);
+			for (const call of calls) assert.ok(ignored(call), `Runtime path must not ship: ${call.getText(file)}`);
+		}
+	}
+});

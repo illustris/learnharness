@@ -18,7 +18,8 @@
  * The practice pick flow mirrors GraphView's contract verbatim (home
  * lifts the pick set; the chip opens the overlay in select mode).
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useServerResync } from "@/components/server-events";
 import { ListTreeIcon } from "lucide-react";
 import { ChainTableOverlay } from "@/components/chain-table.tsx";
 import { GraphCostControl } from "@/components/graph-view.tsx";
@@ -99,24 +100,32 @@ export function MinimalHome({
 	const [chats, setChats] = useState<ChatSummary[]>([]);
 	const [chainsOpen, setChainsOpen] = useState(false);
 
+	const request = useRef<AbortController | null>(null);
 	const readState = useCallback(() => {
-		fetch("/api/graph")
-			.then((res) => res.json() as Promise<GraphSnapshot>)
-			.then(setSnapshot)
-			.catch(() => {});
-		fetch("/api/graph/costs")
-			.then((res) => res.json() as Promise<GraphCostSummary>)
-			.then(setCosts)
-			.catch(() => {});
-		fetch("/api/chats")
-			.then((res) => res.json() as Promise<{ chats: ChatSummary[] }>)
-			.then((body) => setChats(body.chats))
-			.catch(() => {});
+		request.current?.abort();
+		const controller = new AbortController();
+		request.current = controller;
+		const { signal } = controller;
+		async function read<T>(url: string, apply: (data: T) => void) {
+			try {
+				const response = await fetch(url, { signal, cache: "no-store" });
+				if (!response.ok) return;
+				const data = await response.json() as T;
+				if (!signal.aborted) apply(data);
+			} catch { /* retain the last good summary */ }
+		}
+		void read<GraphSnapshot>("/api/graph", setSnapshot);
+		void read<GraphCostSummary>("/api/graph/costs", setCosts);
+		void read<{ chats: ChatSummary[] }>("/api/chats", body => setChats(body.chats));
 	}, []);
+	useServerResync(readState);
 	useEffect(() => {
 		readState();
 		window.addEventListener("lh:graph-revision", readState);
-		return () => window.removeEventListener("lh:graph-revision", readState);
+		return () => {
+			request.current?.abort();
+			window.removeEventListener("lh:graph-revision", readState);
+		};
 	}, [readState]);
 
 	// The practice chip opens the table in select mode (GraphView's law):

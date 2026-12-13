@@ -18,6 +18,9 @@ import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import {
 	ANTIGRAVITY_PROVIDER,
 	needsContinuation,
+	isNeutralTailMarker,
+	importedPluginProblem,
+	type ArchivePresentation,
 	activeProblemOf,
 	activeProblemOccurrenceOf,
 	pendingQuestionOf,
@@ -52,7 +55,9 @@ type NativeQuestionDraft = QuestionDraft & { clipboard?: ClipboardImageDraft };
 export interface PluginProblemAvailability { problemId: string; status: "available" | "unavailable" }
 export interface PluginProblemDraft { submission: PluginProblemSubmissionState; thinking: string }
 export interface PluginQuestionAvailability { questionId: string; status: "available" | "unavailable" }
-export interface SessionRecordSnapshot {
+export interface SessionRecordSnapshot extends ArchivePresentation {
+	title?: string;
+	compacting?: boolean;
 	pluginProblemAvailability?: PluginProblemAvailability;
 	messages: LhMessage[];
 	turnError?: string;
@@ -242,7 +247,13 @@ function activeMarkdownPartId(message: LhMessage | undefined, view: readonly LhV
 	return undefined;
 }
 
-export interface SessionState {
+export interface SessionState extends ArchivePresentation {
+	archiveResuming: boolean;
+	archiveError?: string;
+	refresh: "ready" | "reading" | "failed";
+	verifiedMount: boolean;
+	refreshTicket: number;
+	compacting: boolean;
 	pluginProblemAvailability?: PluginProblemAvailability;
 	messages: LhViewMessage[];
 	/** Client-only presentation: the active Markdown part, distinct from turn/tool liveness. */
@@ -284,7 +295,8 @@ export function visibleQueuedSteers(
 	return queue.filter((s) => !ids.has(s.id));
 }
 
-export interface SessionModelOptions extends SessionModelDeps {
+export interface SessionModelOptions extends SessionModelDeps, ArchivePresentation {
+	initiallyCompacting?: boolean;
 	chatId: string;
 	initialMessages: LhMessage[];
 	/** Retained, memory-only server failure when reopening a session. */
@@ -312,6 +324,18 @@ export class SessionModel {
 	// optimistic appends and the streaming turn's messages). The tail dies
 	// at every full sync; the write-ahead absorbs the optimistic entries.
 	private base: LhMessage[];
+	private importedIds?: ReadonlySet<string>;
+	private archive: ArchivePresentation = {};
+	private resumingHold?: string;
+	private archiveError?: string;
+	private refresh: SessionState["refresh"] = "ready";
+	private refreshTicket = 0;
+	private verifiedMount = false;
+	private refreshRevision = 0;
+	private compacting: boolean;
+	private compactionRevision = 0;
+	private serverRunning = false;
+	private pausedResult?: string;
 	private tail: LhMessage[] = [];
 	private questionDrafts = new Map<string, NativeQuestionDraft>();
 	private pluginQuestionDrafts = new Map<string, PluginQuestionDraft>();
@@ -367,6 +391,8 @@ export class SessionModel {
 	constructor(opts: SessionModelOptions) {
 		this.chatId = opts.chatId;
 		this.base = copyImmutableData(opts.initialMessages);
+		this.compacting = !!opts.initiallyCompacting;
+		this.adoptArchive(opts);
 		this.tail = copyImmutableData(this.tail);
 		if (pluginQuestionCallsOf(this.base).some(call => call.status === "answerable" || call.status === "unreadable")) { this.reconciliationValue = "syncing"; this.readyRef = false; }
 		this.errorValue = opts.initialError === undefined ? null : { message: opts.initialError };
@@ -411,10 +437,17 @@ export class SessionModel {
 			!this.incompleteUsageIds.has(latest.id) && (!live || latest.id === this.liveFailureId)
 				? { message: latest.errorMessage ?? "An error occurred." }
 				: null;
-		const view = projectView(messages, live);
+		const view = projectView(messages, live, this.importedIds);
 		const activeMessage = live && this.streamingMessageId !== null
 			? this.tail.findLast(m => m.id === this.streamingMessageId) : undefined;
 		return {
+			...this.archive,
+			archiveResuming: this.resumingHold !== undefined,
+			archiveError: this.archiveError,
+			refresh: this.refresh,
+			verifiedMount: this.verifiedMount,
+			refreshTicket: this.refreshTicket,
+			compacting: this.compacting,
 			messages: view,
 			activeMarkdownPartId: activeMarkdownPartId(activeMessage, view),
 			nativeMessages: messages,
@@ -460,6 +493,96 @@ export class SessionModel {
 
 	private invalidateCanonicalReads(): void { this.canonicalEpoch++; }
 
+	/** A notification fences even callbacks already awaiting dictation or a plugin. */
+	inputBlocked(ticket = this.refreshTicket): boolean {
+		return ticket !== this.refreshTicket || !!this.archive.archiveHold || !!this.resumingHold || this.refresh !== "ready" || this.compacting;
+	}
+
+	setCompacting(running: boolean): void {
+		this.compactionRevision++;
+		this.compacting = running;
+		this.onChange?.();
+	}
+
+	private continuationTail(): string | undefined {
+		const last = this.base.findLast(message => !isNeutralTailMarker(message));
+		return last?.role === "toolResult" ? last.id : undefined;
+	}
+
+	private adoptArchive({ archiveHold, importedMessageIds, archiveDeliveryPending }: ArchivePresentation): void {
+		if (archiveHold?.id !== this.archive.archiveHold?.id) this.archiveError = undefined;
+		this.archive = copyImmutableData({ archiveHold, importedMessageIds, archiveDeliveryPending });
+		this.importedIds = importedMessageIds?.length ? new Set(importedMessageIds) : undefined;
+		// A release observed by another tab is not that tab's permission to
+		// wake the old batch. New local answers have new result identities.
+		if (archiveHold || archiveDeliveryPending) this.pausedResult = this.continuationTail();
+		if (archiveHold && this.resumingHold !== archiveHold.id) this.resumingHold = undefined;
+	}
+
+	/** Revalidate on reconnect/import, without discarding live stream state.
+	 * A later adopted canonical GET also satisfies this refresh. */
+	async refreshRecord(): Promise<SessionRecordSnapshot | undefined> {
+		this.refreshRevision++;
+		if (this.statusValue === "submitted" || this.statusValue === "streaming") return;
+		// Resume owns the post-release GET. A racing notification may still
+		// adopt newer truth, but cannot invalidate that GET merely by arriving.
+		if (this.resumingHold) return this.readRecord().catch(() => undefined);
+		const ticket = this.refreshTicket = this.canonicalIssued + 1;
+		this.refresh = "reading";
+		this.onChange?.();
+		try { return await this.readRecord(); }
+		catch { return undefined; }
+		finally {
+			if (ticket === this.refreshTicket && this.refresh === "reading") {
+				this.refresh = "failed";
+				this.onChange?.();
+			}
+		}
+	}
+
+	/** The SSR seed may predate a write in another window. Never promote a
+	 * stale opening into a steer, or send a URL/stashed prompt into an import. */
+	openingAllowed(): boolean {
+		return this.verifiedMount && !this.inputBlocked() && !this.automaticContinuationBlocked && !this.archive.importedMessageIds && !this.archive.archiveDeliveryPending &&
+			!this.serverRunning && this.readyRef && !this.tail.length && !this.base.some(m => m.role === "user" || m.role === "assistant");
+	}
+
+	async resumeArchive(holdId: string): Promise<void> {
+		if (this.archive.archiveHold?.id !== holdId || this.resumingHold || this.compacting || this.refresh !== "ready" ||
+			this.statusValue === "submitted" || this.statusValue === "streaming") return;
+		const connection = this.connectionGeneration, epoch = this.canonicalEpoch;
+		const tail = this.continuationTail();
+		this.resumingHold = holdId;
+		this.archiveError = undefined;
+		this.onChange?.();
+		let released = false;
+		try {
+			const response = await this.fetch(`/api/chats/${encodeURIComponent(this.chatId)}/archive-resume`, {
+				method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ holdId }),
+			});
+			const result = await response.json() as ArchivePresentation & { released: boolean };
+			if (connection !== this.connectionGeneration || epoch !== this.canonicalEpoch || this.resumingHold !== holdId) return;
+			// The acknowledgement is permission, never transcript authority.
+			// record-changed can beat it (including on this very connection).
+			const ticket = this.canonicalIssued + 1;
+			await this.readRecord();
+			if (epoch !== this.canonicalEpoch || this.canonicalAcknowledged < ticket || this.resumingHold !== holdId) return;
+			if (!response.ok || this.archive.archiveHold) {
+				this.archiveError = "Could not resume. Review the current paused work and try again.";
+				return;
+			}
+			released = result.released === true && !result.archiveDeliveryPending && !result.archiveHold;
+		} catch {
+			if (connection === this.connectionGeneration && this.resumingHold === holdId) this.archiveError = "Could not confirm the resume. Refresh the session or try again.";
+		} finally {
+			if (connection === this.connectionGeneration && this.resumingHold === holdId) {
+				this.resumingHold = undefined;
+				this.onChange?.();
+			}
+		}
+		if (released && tail && tail === this.continuationTail()) await this.continueCurrent(true);
+	}
+
 	private releaseImagePost(owner: AbortController | null): void {
 		if (owner && this.imagePostOwner === owner) {
 			this.imagePostOwner = null;
@@ -488,6 +611,7 @@ export class SessionModel {
 	async readRecord(options: SessionRecordReadOptions = {}): Promise<SessionRecordSnapshot | undefined> {
 		const ticket = ++this.canonicalIssued;
 		const epoch = this.canonicalEpoch;
+		const compactionRevision = this.compactionRevision;
 		const response = await this.fetchView(`/api/chats/${encodeURIComponent(this.chatId)}`, options.signal, options.recoveringDrop === true);
 		if (!response.ok) {
 			const detail = await response.text();
@@ -499,18 +623,28 @@ export class SessionModel {
 		catch (error) { if (options.recoveringDrop && !options.signal?.aborted) throw new StreamReadError(error); throw error; }
 		const record = JSON.parse(text) as SessionRecordSnapshot;
 		if (!Array.isArray(record.messages)) throw new Error("Could not sync the saved session.");
-		if (epoch !== this.canonicalEpoch || ticket < this.canonicalAcknowledged || options.signal?.aborted || options.isCurrent?.() === false) return undefined;
+		if (epoch !== this.canonicalEpoch || ticket < this.refreshTicket || ticket < this.canonicalAcknowledged || options.signal?.aborted || options.isCurrent?.() === false) return undefined;
 		const mode = options.adoption ?? "replace";
 		// Returning undefined also prevents callers from certifying a deferred
 		// append/replace as applied canonical authority. No stale snapshot is queued.
 		if (mode !== "none" && this.imagePostOwner) return undefined;
 		if (mode === "replace" && !options.allowInFlight && (this.statusValue === "submitted" || this.statusValue === "streaming")) return undefined;
 		if (mode === "append") {
-			if (!this.appendMessages(record.messages, record.pluginQuestionAvailability, true, record.pluginProblemAvailability)) return undefined;
+			if (!this.appendMessages(record.messages, record.pluginQuestionAvailability, true, record.pluginProblemAvailability, record)) return undefined;
 			this.canonicalAcknowledged = Math.max(this.canonicalAcknowledged, ticket);
 		} else if (mode === "replace") {
 			this.canonicalAcknowledged = Math.max(this.canonicalAcknowledged, ticket);
-			this.replaceMessages(record.messages, record.turnError, record.pluginQuestionAvailability, record.pluginProblemAvailability);
+			this.refresh = "ready";
+			this.verifiedMount = true;
+			// A cached page can carry an already-resolved plugin question. Its
+			// initial sync gate ends here even if no editor remains to reconcile.
+			if (!this.reconciliationTask && this.reconciliationValue === "syncing") {
+				this.reconciliationValue = "ready";
+				this.readyRef = this.statusValue === "ready";
+			}
+			this.serverRunning = record.turnInFlight === true;
+			if (compactionRevision === this.compactionRevision && record.compacting !== undefined) this.compacting = record.compacting;
+			this.replaceMessages(record.messages, record.turnError, record.pluginQuestionAvailability, record.pluginProblemAvailability, record);
 		}
 		return record;
 	}
@@ -548,7 +682,7 @@ export class SessionModel {
 				if (this.canonicalEpoch !== epoch) throw new Error("Canonical read was invalidated.");
 				// A newer successfully adopted GET is authority too; a merely
 				// issued/pending read cannot suppress this terminal response.
-				if (!record && this.canonicalAcknowledged < requiredTicket) return false;
+				if (!record && this.canonicalAcknowledged < requiredTicket) throw new Error("Canonical read was superseded.");
 				this.reconciliationValue = "ready";
 				this.readyRef = this.statusValue === "ready";
 				return true;
@@ -585,12 +719,13 @@ export class SessionModel {
 	}
 
 	async dismissPluginQuestion(occurrence: PluginQuestionOccurrence, questionId?: string): Promise<void> {
-		if (!this.readyRef) return;
+		if (!this.readyRef || this.inputBlocked()) return;
 		const current = pluginQuestionCallsOf(this.base).find(call => (call.status === "answerable" || call.status === "unreadable") && samePluginQuestionOccurrence(call.occurrence, occurrence));
 		if (!current || (current.snapshot ? current.snapshot.questionId !== questionId : current.annotation.status !== "unreadable" || (questionId !== undefined && (current.annotation.binding?.questionId ?? current.annotation.identity?.questionId) !== questionId))) return;
 		this.setStatus("submitted");
 		try {
 			const response = await this.fetch(`/api/chats/${encodeURIComponent(this.chatId)}/dismiss`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ input: { type: "dismiss-plugin-question", occurrence, ...(questionId ? { questionId } : {}) } }) });
+			if (response.status === 412) { await this.reconcile(); return; }
 			if (!response.ok) throw new Error("The dismissal failed.");
 			await response.text();
 			this.invalidateCanonicalReads();
@@ -601,10 +736,12 @@ export class SessionModel {
 
 	/** The 409 identity-retry fetch (the Wave B contract): the event was
 	 *  never persisted (write-ahead happens only on acceptance), so the
-	 *  retry waits out the running turn and re-POSTs the SAME body. Plugin
-	 *  question answers are excluded: a busy refusal needs explicit retry,
-	 *  never an automatic second grading attempt. */
+	 *  retry waits out the running turn and re-POSTs the SAME body. Never
+	 *  retry grading, continuation, or a request from before a refresh:
+	 *  their target may no longer be current. */
 	async postInputEvent(input: ChatInput, signal?: AbortSignal, onPostPending?: (pending: boolean) => void): Promise<Response> {
+		if (this.inputBlocked()) return new Response(null, { status: 412 });
+		const revision = this.refreshRevision;
 		const body = JSON.stringify({ chatId: this.chatId, input });
 		const init: RequestInit = {
 			method: "POST",
@@ -618,15 +755,16 @@ export class SessionModel {
 			finally { onPostPending?.(false); }
 		};
 		let response = await post();
-		if (input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") return response;
+		if (input.type === "plugin-question-answer" || input.type === "plugin-problem-submission" || input.type === "continue") return response;
 		let waited = 0;
 		while (response.status === 409) {
 			await response.body?.cancel().catch(() => {});
-			if (signal?.aborted || waited >= this.waitMaxMs) return response;
+			if (revision !== this.refreshRevision || signal?.aborted || waited >= this.waitMaxMs) return response;
 			await delay(this.pollMs, signal);
 			waited += this.pollMs;
 			if (signal?.aborted) return response;
 			if ((await turnInFlight(this)) !== false) continue;
+			if (revision !== this.refreshRevision || this.inputBlocked()) return response;
 			response = await post(); // may 409 again → loop
 		}
 		return response;
@@ -909,20 +1047,32 @@ export class SessionModel {
 	 * server's 409 + identity retry covers the wake-race window).
 	 */
 	async send(input: ChatInput, onAccepted?: () => void, questionKey?: string, onDeliverySettled?: () => void): Promise<boolean> {
+		return this.sendInput(input, false, onAccepted, questionKey, onDeliverySettled);
+	}
+
+	private async sendInput(input: ChatInput, releasedHere: boolean, onAccepted?: () => void, questionKey?: string, onDeliverySettled?: () => void): Promise<boolean> {
 		let deliverySettled = false;
 		const settleDelivery = () => { if (!deliverySettled) { deliverySettled = true; onDeliverySettled?.(); } };
 		const refused = () => { settleDelivery(); return false; };
 		const recovering = this.statusValue === "error";
-		if (this.reconciliationValue !== "ready" || (!this.readyRef && !recovering)) return refused();
+		if (this.inputBlocked() || this.reconciliationValue !== "ready" || (!this.readyRef && !recovering)) return refused();
+		if (input.type === "continue") {
+			const tail = this.continuationTail();
+			if (this.serverRunning || this.archive.archiveDeliveryPending ||
+				(!releasedHere && tail && (this.pausedResult === tail || this.importedIds?.has(tail)))) return refused();
+			this.pausedResult = tail;
+		}
 		const pluginPending = pendingPluginQuestionOf(this.base);
 		if (!pluginPending && pluginQuestionCallsOf(this.base).some(call => call.status === "unreadable")) return refused();
 		if (pluginPending) {
+			if (this.importedIds?.has(pluginPending.occurrence.messageId)) return refused();
 			if (this.pluginQuestionAvailability?.questionId !== pluginPending.questionId || this.pluginQuestionAvailability.status !== "available") return refused();
 			if (input.type !== "plugin-question-answer" || input.questionId !== pluginPending.questionId || !samePluginQuestionOccurrence(input.occurrence, pluginPending.occurrence)) return refused();
 		} else if (input.type === "plugin-question-answer") return refused();
 		if (input.type === "plugin-problem-submission") {
 			const active = activeProblemOf(this.base)?.pluginProblem, occurrence = activeProblemOccurrenceOf(this.base);
 			if (!active || active.problemId !== input.problemId || !occurrence || !samePluginQuestionOccurrence(occurrence, input.occurrence) ||
+				(this.importedIds && importedPluginProblem(this.base, occurrence, this.importedIds)) ||
 				this.pluginProblemAvailability?.problemId !== active.problemId || this.pluginProblemAvailability.status !== "available") return refused();
 		}
 		if (input.type === "thinking" && activeProblemOf(this.base)?.pluginProblem) return refused();
@@ -949,6 +1099,7 @@ export class SessionModel {
 			try {
 				const record = await this.readRecord({ signal: controller.signal, allowInFlight: true, isCurrent: () => this.consumeAbort === controller });
 				if (this.consumeAbort !== controller || !record) return refused();
+				if (this.inputBlocked()) { this.setStatus("ready"); return refused(); }
 				// No verified record/liveness: retain the draft and never guess
 				// whether a lost acknowledgement meant the input was accepted.
 				if (!Array.isArray(record.messages) || typeof record.turnInFlight !== "boolean") throw new Error("An error occurred.");
@@ -1038,6 +1189,22 @@ export class SessionModel {
 				// flow parses them. Retry's 400s are ordinary user-facing
 				// guidance, so show their error text without JSON syntax.
 				let message = (await res.text()) || `The send failed (${res.status}).`;
+				if (res.status === 412 && this.consumeAbort === controller) {
+					let refusal: { code?: string } | null = null;
+					try { refusal = JSON.parse(message); } catch { /* Keep the original refusal. */ }
+					if (refusal?.code === "archive_held") {
+						// A stale tab lost the import race. Keep drafts, drop only
+						// this refused preview and re-read without replaying input.
+						const ids = new Set(optimistic.map(m => m.id));
+						this.mutate(() => {
+							this.tail = this.tail.filter(m => !ids.has(m.id));
+							for (const id of ids) this.unconfirmedAnswers.delete(id);
+						});
+						this.setStatus("ready");
+						await this.refreshRecord();
+						return false;
+					}
+				}
 				if ((input.type === "retry" || input.type === "retry-question") && res.status === 400) {
 					try {
 						const refusal = JSON.parse(message) as { error?: unknown } | null;
@@ -1121,7 +1288,8 @@ export class SessionModel {
 		let deliverySettled = false;
 		const settleDelivery = () => { if (!deliverySettled) { deliverySettled = true; onDeliverySettled?.(); } };
 		const t = text.trim();
-		if (!t && !images?.length) { settleDelivery(); return false; }
+		const revision = this.refreshRevision;
+		if (this.inputBlocked() || (!t && !images?.length)) { settleDelivery(); return false; }
 		this.invalidateCanonicalReads();
 		const id = `steer_${localId()}`;
 		this.steerQueueValue = [...this.steerQueueValue, { id, text: t }];
@@ -1139,10 +1307,12 @@ export class SessionModel {
 			if (res.ok) { this.invalidateCanonicalReads(); onAccepted?.(); settleDelivery(); await res.text().catch(() => {}); return true; } // parked or delivered — the stream lands the card
 			if (res.status === 409) {
 				dropSteer();
+				if (revision !== this.refreshRevision) { settleDelivery(); return false; }
 				return await this.send({ type: "text", text: t, ...(images?.length ? { images: images.map(image => ({ ...image })) } : {}) }, onAccepted, undefined, settleDelivery); // reuse the prepared payload
 			}
 			dropSteer();
 			settleDelivery();
+			if (res.status === 412) { await this.refreshRecord(); return false; }
 			this.setError((await res.text()) || `The steer failed (${res.status}).`);
 		} catch (err) {
 			dropSteer(); settleDelivery();
@@ -1165,7 +1335,7 @@ export class SessionModel {
 	 * durable record wins: the error surfaces, the record-changed sync
 	 * (or any later refetch) replaces the optimistic append with truth. */
 	async dismissQuestion(toolCallId: string, answer: QuestionAnswerData, questionKey?: string): Promise<void> {
-		if (!this.readyRef || pluginQuestionCallsOf(this.base).some(call => call.status === "answerable" || call.status === "unreadable")) return;
+		if (this.inputBlocked() || !this.readyRef || pluginQuestionCallsOf(this.base).some(call => call.status === "answerable" || call.status === "unreadable")) return;
 		const subject = pendingQuestionOf(this.nativeHistory());
 		if (questionKey !== undefined && (subject?.key !== questionKey || subject.toolCallId !== toolCallId)) return;
 		const tool = pendingCallTool(this.nativeHistory(), toolCallId) ?? "quiz";
@@ -1179,6 +1349,7 @@ export class SessionModel {
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ input: { type: "dismiss", toolCallId, answer } }),
 			});
+			if (res.status === 412) { await this.refreshRecord(); return; }
 			if (!res.ok) throw new Error(`The dismissal failed (${res.status}).`);
 			this.invalidateCanonicalReads();
 		} catch (err) {
@@ -1191,7 +1362,7 @@ export class SessionModel {
 	 *  the SILENT route persists it (no turn, no wake). The composer
 	 *  returns; the conclude synthesis rides the user's next input. */
 	async dismissProblem(problemCallId: string): Promise<void> {
-		if (!this.readyRef) return;
+		if (this.inputBlocked() || !this.readyRef) return;
 		this.invalidateCanonicalReads();
 		this.mutate(() => {
 			this.tail = [...this.tail, { ...newProblemDismissedMarker(problemCallId), id: localId() }];
@@ -1202,6 +1373,7 @@ export class SessionModel {
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ input: { type: "dismiss-problem", problemCallId } }),
 			});
+			if (res.status === 412) { await this.refreshRecord(); return; }
 			if (!res.ok) throw new Error(`The dismissal failed (${res.status}).`);
 			this.invalidateCanonicalReads();
 		} catch (err) {
@@ -1213,6 +1385,10 @@ export class SessionModel {
 	 *  settle watch adopts the record when the server turn finishes. */
 	stop(): void {
 		this.connectionGeneration++;
+		this.resumingHold = undefined;
+		this.refreshTicket = 0;
+		this.refresh = "ready";
+		this.verifiedMount = false;
 		this.retireImagePreview(this.imagePreview?.owner ?? null);
 		this.releaseImagePost(this.imagePostOwner);
 		this.invalidateCanonicalReads();
@@ -1252,16 +1428,17 @@ export class SessionModel {
 	}
 
 	/** Full snapshot swap (the idle settle sync — server canon). */
-	setMessages(record: LhMessage[], turnError?: string, availability?: PluginQuestionAvailability, problemAvailability?: PluginProblemAvailability): void {
+	setMessages(record: LhMessage[], turnError?: string, availability?: PluginQuestionAvailability, problemAvailability?: PluginProblemAvailability, archive?: ArchivePresentation): void {
 		this.invalidateCanonicalReads();
-		this.replaceMessages(record, turnError, availability, problemAvailability);
+		this.replaceMessages(record, turnError, availability, problemAvailability, archive);
 	}
 
-	private replaceMessages(record: LhMessage[], turnError?: string, availability?: PluginQuestionAvailability, problemAvailability?: PluginProblemAvailability): void {
+	private replaceMessages(record: LhMessage[], turnError?: string, availability?: PluginQuestionAvailability, problemAvailability?: PluginProblemAvailability, archive?: ArchivePresentation): void {
 		if (this.imagePostOwner) return;
 		record = copyImmutableData(record);
 		this.mutate(() => {
 			this.base = record;
+			if (archive) this.adoptArchive(archive);
 			this.pluginQuestionAvailability = availability;
 			this.pluginProblemAvailability = problemAvailability;
 			const problemId = activeProblemOf(record)?.pluginProblem?.problemId;
@@ -1287,12 +1464,12 @@ export class SessionModel {
 	 * record already carries by id and optimistic entries it has absorbed
 	 * (their server-stamped copies just landed; without this messages double).
 	 */
-	adoptRecord(record: LhMessage[]): void {
+	adoptRecord(record: LhMessage[], archive?: ArchivePresentation): void {
 		this.invalidateCanonicalReads();
-		this.appendMessages(record);
+		this.appendMessages(record, undefined, false, undefined, archive);
 	}
 
-	private appendMessages(record: LhMessage[], availability?: PluginQuestionAvailability, updateAvailability = false, problemAvailability?: PluginProblemAvailability): boolean {
+	private appendMessages(record: LhMessage[], availability?: PluginQuestionAvailability, updateAvailability = false, problemAvailability?: PluginProblemAvailability, archive?: ArchivePresentation): boolean {
 		if (this.imagePostOwner) return false;
 		record = copyImmutableData(record);
 		const recordIds = new Set(record.map((m) => (m as { id?: string }).id));
@@ -1300,6 +1477,7 @@ export class SessionModel {
 		if (baseAbsorbed) return false; // not a pure append — the idle full sync is the net
 		this.mutate(() => {
 			this.base = record;
+			if (archive) this.adoptArchive(archive);
 			if (updateAvailability) { this.pluginQuestionAvailability = availability; this.pluginProblemAvailability = problemAvailability; }
 			this.tail = this.tail.filter((m) => !(typeof m.id === "string" && recordIds.has(m.id)) && !absorbed(m, record));
 			// Append-only refreshes can precede a live question's durable pose.
@@ -1311,8 +1489,14 @@ export class SessionModel {
 	/** Automatic mount/sync continuation is never permission to retry a
 	 * failed turn. Read current model truth, not a stale React closure. */
 	async continueIfOwed(record: readonly LhMessage[]): Promise<void> {
-		if (this.readyRef && !this.automaticContinuationBlocked && this.getState().error === null && needsContinuation(record)) {
-			await this.send({ type: "continue" });
+		if (record !== this.base && (record.length !== this.base.length || record.some((m, i) => m.id !== this.base[i]?.id))) return;
+		await this.continueCurrent(false);
+	}
+
+	private async continueCurrent(initiator: boolean): Promise<void> {
+		if (!this.readyRef || this.inputBlocked() || this.automaticContinuationBlocked) return;
+		if (needsContinuation(this.base) && this.getState().error === null) {
+			await this.sendInput({ type: "continue" }, initiator);
 		}
 	}
 

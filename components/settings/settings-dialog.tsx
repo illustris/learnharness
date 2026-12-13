@@ -209,6 +209,7 @@ export function SettingsDialogBody({
 	/** Hosted mode: the operator owns file access; the editor is hidden. */
 	const [fileAccessManaged, setFileAccessManaged] = useState(false);
 	const [sharedProvidersOnly, setSharedProvidersOnly] = useState(false);
+	const [freeRecallByDefault, setFreeRecallByDefault] = useState(false);
 	// MenuShell open-count — drives the content column's scroll lock.
 	const [openMenus, setOpenMenus] = useState(0);
 	const contentRef = useRef<HTMLDivElement | null>(null);
@@ -301,11 +302,18 @@ export function SettingsDialogBody({
 			.then((r) =>
 				r.ok ? r.json() : Promise.reject(new Error(`status ${r.status}`)),
 			)
-			.then((body: { settings: UserSettings | null; fileAccessError?: string; fileAccessManaged?: boolean; sharedProvidersOnly?: boolean }) => {
+			.then((body: {
+				settings: UserSettings | null;
+				fileAccessError?: string;
+				fileAccessManaged?: boolean;
+				sharedProvidersOnly?: boolean;
+				freeRecallByDefault?: boolean;
+			}) => {
 				// A static fact about the deployment (hosted mode), not part of the
 				// record's write ordering — set directly, never raced.
 				if (alive && body.fileAccessManaged) setFileAccessManaged(true);
 				if (alive && body.sharedProvidersOnly) setSharedProvidersOnly(true);
+				if (alive) setFreeRecallByDefault(body.freeRecallByDefault === true);
 				applyLoaded(body.settings ?? { version: CURRENT_SETTINGS_VERSION }, body.fileAccessError ?? null);
 			})
 			.catch(() => applyLoaded(null));
@@ -533,6 +541,7 @@ export function SettingsDialogBody({
 										agent={record.agent}
 										fileAccessError={fileAccessError}
 										fileAccessManaged={fileAccessManaged}
+										freeRecallByDefault={freeRecallByDefault}
 										models={record.models}
 										graph={record.graph}
 										compaction={record.compaction}

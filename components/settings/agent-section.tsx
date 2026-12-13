@@ -368,6 +368,7 @@ export function AgentSection({
 	/** Hosted mode: the operator owns file access (LH_HOSTED_FOLDERS); the
 	 *  per-user editor is replaced by a notice. */
 	fileAccessManaged = false,
+	freeRecallByDefault,
 	models,
 	graph,
 	compaction,
@@ -379,6 +380,7 @@ export function AgentSection({
 	agent: AgentSettings | undefined;
 	fileAccessError?: string | null;
 	fileAccessManaged?: boolean;
+	freeRecallByDefault?: boolean;
 	/** The `models` section (slot pins — engine-level, PUT /api/settings/models). */
 	models: ModelsSettings | undefined;
 	/** The `graph` section — READ ONLY here: the graphTools row composes its
@@ -598,10 +600,8 @@ export function AgentSection({
 	);
 
 
-	// Resolved through the SAME core resolver the server's effective
-	// settings use (the GraphSection precedent): the hint and placeholder
-	// report exactly the number the trigger waits for.
-	const resolvedAgent = resolveSettings(agent === undefined ? null : { version: 1, agent }).agent;
+	// Resolve the same defaults as the tutors, but compose writes from the raw agent section.
+	const resolvedAgent = resolveSettings(agent === undefined ? null : { version: 1, agent }, freeRecallByDefault).agent;
 	const resolvedCompaction = resolveSettings(
 		compaction === undefined ? null : { version: 1, compaction },
 	).compaction;
@@ -810,9 +810,9 @@ export function AgentSection({
 				{/* The quizzing mechanic (owner 2026-09-27): segmented — exactly one
 				    of Multiple choice / Free recall is active; the choice swaps which
 				    quizzing tool BOTH agents carry (prober checks + teach checks).
-				    Persisted as agent.tools.explain; absent = Multiple choice. */}
+				    Persisted as agent.tools.explain only when the learner chooses a mode. */}
 				{(() => {
-					const free = agent?.tools?.explain === true;
+					const free = resolvedAgent.tools.explain === true;
 					return (
 						<SettingsRow
 							label="Quizzing"

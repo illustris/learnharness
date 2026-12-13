@@ -16,8 +16,8 @@
  * - per-chat overrides: the chat record's ChatSettings applies via the
  *   conversation chain in chat-handler (chat.model → strong slot) — prober
  *   and teacher stay chat-controlled, never settings-record-controlled;
- * - tool toggles: passed through as the delta map; consumers look up by
- *   tool id with absent → enabled (the honoring lives in the agent band);
+ * - ordinary tool toggles: passed through as the delta map; the agent
+ *   band treats missing keys as enabled. Quizzing can have a hosted default.
  * - prompt switches: passed through; effective composition lives in
  *   src/store/prompt-overrides.ts (segment list derived from source).
  */
@@ -85,7 +85,7 @@ export interface EffectiveSettings {
 	agent: {
 		workerRequestConcurrency: number;
 		models: Record<BackgroundModelRole, EffectiveModelSpec | undefined>;
-		/** Delta map as stored — consumers resolve absent key → enabled. */
+		/** Tool deltas with the quizzing default applied, never written back. */
 		tools: Record<string, boolean>;
 		/** Delta map as stored — absent key → override off. */
 		prompts: Record<string, boolean>;
@@ -190,7 +190,7 @@ export function resolveModelSpec(
  *  factory-defaulted field lands on its default; MODEL fields resolve to
  *  null/undefined when unset (no factory pins exist — BYOK all the way
  *  down, owner 2026-09-22). */
-export function resolveSettings(record: UserSettings | null): EffectiveSettings {
+export function resolveSettings(record: UserSettings | null, freeRecallByDefault = false): EffectiveSettings {
 	const agent = record?.agent ?? {};
 	const modelsSection = record?.models ?? {};
 	const appearance = record?.appearance ?? {};
@@ -212,7 +212,9 @@ export function resolveSettings(record: UserSettings | null): EffectiveSettings 
 		agent: {
 			workerRequestConcurrency: agent.workerRequestConcurrency ?? FACTORY_SETTINGS.agent.workerRequestConcurrency,
 			models,
-			tools: agent.tools ?? {},
+			tools: freeRecallByDefault && agent.tools?.explain === undefined
+				? { ...agent.tools, explain: true }
+				: agent.tools ?? {},
 			prompts: agent.prompts ?? {},
 			search: agent.search ?? {},
 			graphTools: agent.graphTools ?? {},

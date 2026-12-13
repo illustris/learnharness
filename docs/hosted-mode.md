@@ -18,6 +18,7 @@ named under [Verification](#verification).
 | `LH_COOKIE_INSECURE=1` | Dev only: drop `Secure` from cookies, for a plain-http local provider. |
 | `LH_ALLOWED_HOSTS` | The public host name, when the app is reached behind a proxy under a name that is not `localhost` or an IP. |
 | `LH_HOSTED_FOLDERS` | Optional: comma-separated learner-source folders the operator shares with everyone (`~`/absolute, resolved against the **server** user's home). Unset means no learner-file access for anyone. |
+| `LH_DEFAULT_QUIZZING` | Set to `free` to default both tutors to Free recall instead of Multiple choice. A learner's choice in Settings → Agent → Tools → Quizzing always takes precedence. Ignored outside hosted mode. |
 | `LH_DATA_DIR` | The data root. Each user's records live under `users/<sub>/`. |
 
 A half-configuration fails loudly at the first request: if `LH_OIDC_ISSUER` is

@@ -86,6 +86,29 @@ afterEach(async () => {
 	restore?.(); restore = undefined; globalThis.fetch = originalFetch;
 });
 
+it("shows the hosted quiz default without saving it when another tool changes", async () => {
+	const f = fixture();
+	const fallback = globalThis.fetch;
+	let agent: { tools?: Record<string, boolean> } = {};
+	globalThis.fetch = async (input, init) => {
+		if (input === "/api/settings") return Response.json({ settings: null, freeRecallByDefault: true });
+		if (input === "/api/settings/agent" && init?.method === "PUT") {
+			agent = JSON.parse(String(init.body));
+			return Response.json({ settings: { version: 1, agent } });
+		}
+		return fallback(input, init);
+	};
+	await f.mount();
+	await f.open("agent");
+	assert.equal(byTest("quiz-mechanics-free").getAttribute("aria-checked"), "true");
+	await act(async () => byTest("tool-row-pdf").querySelector<HTMLElement>('[role="switch"]')!.click());
+	assert.deepEqual(agent.tools, { pdf: false });
+	assert.equal(byTest("quiz-mechanics-free").getAttribute("aria-checked"), "true");
+	await act(async () => byTest("quiz-mechanics-choice").click());
+	assert.deepEqual(agent.tools, { pdf: false, explain: false });
+	assert.equal(byTest("quiz-mechanics-choice").getAttribute("aria-checked"), "true");
+});
+
 it("Settings remains painted, mounted and stateful beneath a child; one Escape restores only Settings", async () => {
 	const f = fixture(); await f.mount(); await f.open();
 	const frame = byTest("settings-dialog"), content = byTest("settings-content");

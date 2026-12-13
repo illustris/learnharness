@@ -14,6 +14,7 @@ import type { PluginAgentKind, PluginBackendContext, PluginBackendModule, Plugin
 import type { PluginAgentService } from "../core/plugin-agents.ts";
 import type { PluginWorkerService } from "../core/plugin-workers.ts";
 import type { ServerEvent } from "../core/events.ts";
+import { assertWorkspaceWrite, claimWorkspaceUse, withWorkspaceUse } from "../core/workspace-use.ts";
 import { safePluginDataDirectory } from "../store/plugin-data-paths.ts";
 import { compareCommunityVersions, REPOSITORY_PATTERN, SHA256_PATTERN, type CommunityListing, type CommunityRelease } from "../core/community-catalog.ts";
 import { catalogTreeDigest, publishCatalogFiles, removeCatalogFiles } from "./community-plugin-files.ts";
@@ -114,9 +115,10 @@ function targets(agents: PluginAgentKind[]): Set<PluginAgentKind> {
 }
 const safeSegment = (p: string) => /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(p);
 
-function readState(filename: string): State {
-	if (!exists(filename)) return { version: 1, enabled: Object.create(null), communityEnabled: false, catalog: Object.create(null) };
-	if (!fs.lstatSync(filename).isFile() || fs.lstatSync(filename).isSymbolicLink()) throw new Error("Unsafe plugins-state.json");
+export function readState(filename: string): State {
+	const stat = fs.lstatSync(filename, { throwIfNoEntry: false });
+	if (!stat) return { version: 1, enabled: Object.create(null), communityEnabled: false, catalog: Object.create(null) };
+	if (!stat.isFile() || stat.nlink !== 1) throw new Error("Unsafe plugins-state.json");
 	const value: unknown = JSON.parse(fs.readFileSync(/* turbopackIgnore: true */ filename, "utf8"));
 	if (!object(value) || value.version !== 1 || !object(value.enabled)) throw new Error("Invalid or unsupported plugins-state.json");
 	const enabled: Record<string, boolean> = Object.create(null);
@@ -136,6 +138,7 @@ function readState(filename: string): State {
 	return { version: 1, enabled, communityEnabled: value.communityEnabled === true, catalog };
 }
 function writeState(filename: string, state: State): void {
+	assertWorkspaceWrite();
 	const temp = `${filename}.${randomUUID()}.tmp`;
 	try {
 		const fd = fs.openSync(temp, "wx", 0o600);
@@ -222,9 +225,11 @@ export function createPluginHost(deps: PluginHostDependencies) {
 	let disposing: Promise<void> | undefined;
 	const assertOpen = () => { if (disposed) throw new PluginHostError(503, "Plugin host is disposed"); };
 	const change = () => { if (disposed) return; try { deps.onChange?.(communityEnabled); } catch { /* Observers do not own host lifecycle. */ } };
-	const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
+	// Admission belongs to the queued operation, not to the HTTP request that
+	// enqueued it. In particular, saved community activation runs after ready.
+	const enqueue = <T>(fn: () => Promise<T>): Promise<T> => withWorkspaceUse(() => {
 		const result = serial.then(fn); serial = result.catch(() => {}); return result;
-	};
+	});
 	const get = (id: string) => { const pkg = packages.get(id); if (!pkg) throw new PluginHostError(404, `Unknown plugin: ${id}`); return pkg; };
 	const live = (pkg: Package, activation: Activation) => !disposed && (pkg.info.origin === "core" || communityEnabled) && pkg.activation === activation && !activation.controller.signal.aborted;
 
@@ -261,8 +266,11 @@ export function createPluginHost(deps: PluginHostDependencies) {
 			if (!pkg.blocked) { pkg.info.status = "disabled"; pkg.info.error = pkg.restart; }
 			return Promise.resolve();
 		}
-		let finish!: () => void;
-		const retirement = new Promise<void>(resolve => { finish = resolve; });
+		const { promise, resolve: finish } = Promise.withResolvers<void>();
+		// Off can return before activation/cleanup cooperates. Keep this child
+		// claim until even an interrupted activation's late cleanup has settled.
+		const release = claimWorkspaceUse();
+		const retirement = promise.finally(release);
 		pkg.retiring = retirement;
 		invalidateActivation(pkg, activation);
 		pkg.info.status = failure || pkg.blocked ? "error" : "disabled";
@@ -310,11 +318,9 @@ export function createPluginHost(deps: PluginHostDependencies) {
 			if (typeof fn !== "function") throw new Error("Plugin cleanup must be a function");
 			if (live(pkg, activation)) activation.cleanups.push(fn);
 			else {
-				try {
-					const task = Promise.resolve(fn()).catch(() => {});
-					activation.lateCleanups.add(task);
-					void task.then(() => activation.lateCleanups.delete(task));
-				} catch { /* Late cleanup still gets a chance to release resources. */ }
+				const task = withWorkspaceUse(fn).catch(() => {});
+				activation.lateCleanups.add(task);
+				void task.then(() => activation.lateCleanups.delete(task));
 			}
 		};
 		try {
@@ -389,7 +395,7 @@ export function createPluginHost(deps: PluginHostDependencies) {
 							let subscribed = true;
 							const unsubscribe = deps.subscribeEvents?.(event => {
 								if (!subscribed || !live(pkg, activation)) return;
-								try { Promise.resolve(listener(event)).catch(() => {}); } catch { /* Isolate plugin listeners. */ }
+								void withWorkspaceUse(() => listener(event)).catch(() => { /* Isolate plugin listeners. */ });
 							});
 							const off = () => { if (subscribed) { subscribed = false; unsubscribe?.(); } };
 							cleanup(off); return off;
@@ -652,9 +658,9 @@ export function createPluginHost(deps: PluginHostDependencies) {
 								requireActive();
 								const combined = signal ? AbortSignal.any([signal, activation.controller.signal]) : activation.controller.signal;
 								combined.throwIfAborted();
-								const output = await execute.call(tool, toolCallId, input, combined, onUpdate ? update => {
+								const output = await withWorkspaceUse(() => execute.call(tool, toolCallId, input, combined, onUpdate ? update => {
 									if (live(pkg, activation) && !combined.aborted) onUpdate(update);
-								} : undefined);
+								} : undefined));
 								combined.throwIfAborted();
 								return output;
 							},
@@ -799,7 +805,7 @@ export function createPluginHost(deps: PluginHostDependencies) {
 			});
 		},
 		async setCommunityEnabled(enabled: boolean, options?: { background: boolean }): Promise<void> {
-			if (!enabled) return disableCommunity(options?.background);
+			if (!enabled) return withWorkspaceUse(() => disableCommunity(options?.background));
 			const offEpoch = communityOffEpoch;
 			let resume: Promise<void> | undefined;
 			await enqueue(async () => {
@@ -869,7 +875,7 @@ export function createPluginHost(deps: PluginHostDependencies) {
 			if (!operationId.test(operation)) throw new PluginHostError(400, "Invalid plugin operation id");
 			const handler = activation.handlers.get(operation);
 			if (!handler) throw new PluginHostError(404, `Unknown plugin operation: ${operation}`);
-			return handler(input);
+			return withWorkspaceUse(() => handler(input));
 		},
 		async convertDocument(id: string, request: Request): ReturnType<PluginFrontendContext["documents"]["toMarkdown"]> {
 			assertOpen();
@@ -884,7 +890,7 @@ export function createPluginHost(deps: PluginHostDependencies) {
 			if (!deps.convertDocument) throw new PluginHostError(503, "Document conversion is unavailable");
 			const signal = AbortSignal.any([activation.controller.signal, request.signal]);
 			try {
-				const result = await deps.convertDocument(request, signal);
+				const result = await withWorkspaceUse(() => deps.convertDocument!(request, signal));
 				requireCurrent();
 				return result;
 			} catch (error) { requireCurrent(); throw error; }
@@ -907,14 +913,20 @@ export function createPluginHost(deps: PluginHostDependencies) {
 		},
 		dispose(): Promise<void> {
 			if (disposing) return disposing;
-			disposed = true; // Immediately fence callers, including queued work.
-			for (const pkg of packages.values()) pkg.activation?.controller.abort();
-			const stopped = [...packages.values()].filter(pkg => pkg.info.origin === "community").map(pkg => stopCommunity(pkg));
-			disposing = enqueue(async () => {
-				for (const pkg of packages.values()) {
-					if (pkg.info.origin === "core") { await deactivate(pkg); pkg.info.status = "disabled"; }
-				}
-			}).then(async () => { await Promise.all(stopped); });
+			disposing = withWorkspaceUse(async () => {
+				disposed = true; // Immediately fence callers, including queued work.
+				for (const pkg of packages.values()) pkg.activation?.controller.abort();
+				const stopped = [...packages.values()].filter(pkg => pkg.info.origin === "community").map(pkg => stopCommunity(pkg));
+				await enqueue(async () => {
+					for (const pkg of packages.values()) {
+						if (pkg.info.origin === "core") { await deactivate(pkg); pkg.info.status = "disabled"; }
+					}
+				});
+				await Promise.all(stopped);
+			}).catch(error => {
+				if (!disposed) disposing = undefined; // Admission failed; disposal can be retried.
+				throw error;
+			});
 			return disposing;
 		},
 	};

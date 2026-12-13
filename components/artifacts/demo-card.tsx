@@ -8,6 +8,7 @@ import { ChatActionsContext } from "@/components/chat";
 import { downloadFile, slugFilename } from "@/components/artifacts/download";
 import { DispatchCard } from "@/components/artifacts/dispatch-card";
 import type { ArtifactPartProps, DemoResult } from "@/src/core";
+import { useImportedPart } from "../imported-part-context";
 
 /**
  * Demo artifact card (W6): while the part is input-available, a job activity
@@ -100,6 +101,7 @@ export function DemoOutputCard({
 	messageId?: string;
 	initialInverted?: boolean;
 }) {
+	const imported = useImportedPart();
 	const result = output as DemoResult | undefined;
 	if (!result || typeof result.html !== "string" || typeof result.title !== "string") {
 		return (
@@ -120,9 +122,21 @@ export function DemoOutputCard({
 			</div>
 		);
 	}
+	if (imported) return <ImportedDemo key={messageId} title={result.title} html={result.html} initialInverted={initialInverted} />;
 	return (
 		<DemoFrame title={result.title} html={result.html} messageId={messageId} initialInverted={initialInverted} />
 	);
+}
+
+/** Consent is local to this exact artifact, not to a React list position. */
+function ImportedDemo({ title, html, initialInverted }: { title: string; html: string; initialInverted: boolean }) {
+	const [opened, setOpened] = useState<string>();
+	if (opened === html) return <DemoFrame title={title} html={html} initialInverted={initialInverted} />;
+	return <div className="rounded-xl border bg-card p-4 text-sm text-card-foreground">
+		<p className="font-medium">{title}</p>
+		<p className="my-2 text-muted-foreground">This imported demo runs scripts in a sandbox. Open it only if you trust its source.</p>
+		<button type="button" className="rounded-md border px-3 py-1.5 hover:bg-accent" onClick={() => setOpened(html)}>Open imported demo</button>
+	</div>;
 }
 
 function DemoFrame({
@@ -137,6 +151,7 @@ function DemoFrame({
 	initialInverted?: boolean;
 }) {
 	const actions = useContext(ChatActionsContext);
+	const imported = useImportedPart();
 	const iframeRef = useRef<HTMLIFrameElement | null>(null);
 	const [state, setState] = useState<DemoBridgeState>(INITIAL_DEMO_BRIDGE_STATE);
 	// Brightness inversion (owner, 2026-10-07): the switch state PERSISTS on
@@ -189,7 +204,7 @@ function DemoFrame({
 						title="Invert colors"
 						discIcon={<InvertDiscIcon className="size-3" />}
 					/>
-					<button
+					{!imported && <button
 						type="button"
 						aria-label="Download demo as HTML"
 						title="Download as HTML"
@@ -198,14 +213,14 @@ function DemoFrame({
 						className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 					>
 						<DownloadIcon className="size-3.5" />
-					</button>
+					</button>}
 				</div>
 			</div>
 			{state.error && (
 				<DemoErrorChip
 					title={title}
 					message={state.error}
-					onSend={actions ? () => actions.sendText(`The demo "${title}" threw an error: ${state.error}`) : undefined}
+					onSend={!imported && actions ? () => actions.sendText(`The demo "${title}" threw an error: ${state.error}`) : undefined}
 				/>
 			)}
 			<iframe

@@ -6,6 +6,7 @@ import type { PluginCleanup } from "@/src/core";
 import type { QuestionRendererRegistration } from "./plugin-manager";
 import { ToolContentResponse } from "./ai-elements/message";
 import { ThinkingBlock } from "./thinking-block";
+import { useImportedPart } from "./imported-part-context";
 
 export function questionMountContext(snapshot: PluginQuestionSnapshot, chatId: string, signal: AbortSignal): PluginQuestionMountContext {
 	return Object.freeze({ input: freezePluginQuestionValue(clonePluginQuestionJson(snapshot.input)) as unknown as PluginQuestionSnapshot["input"], chatId, questionId: snapshot.questionId, contractVersion: snapshot.contractVersion, variant: snapshot.variant, signal });
@@ -16,7 +17,8 @@ export function PluginQuestionPresentation({ snapshot, chatId, registration, ans
 }) {
 	const root = useRef<HTMLDivElement>(null);
 	const [unavailable, setUnavailable] = useState(false);
-	const mount = answer ? registration?.renderer.mountAnswered : registration?.renderer.mountQuestion;
+	const imported = useImportedPart();
+	const mount = imported ? undefined : answer ? registration?.renderer.mountAnswered : registration?.renderer.mountQuestion;
 	const failure = useRef(failed); failure.current = failed;
 	useEffect(() => {
 		setUnavailable(false);
@@ -59,6 +61,7 @@ export function PluginQuestionPresentation({ snapshot, chatId, registration, ans
 		{/* Keep the host root attached even during fallback so a replacement
 		    generation can mount immediately; each mount still owns its child. */}
 		<div ref={root} hidden={fallback} />
+		{imported && answer && <ToolContentResponse>{snapshot.input.question}</ToolContentResponse>}
 		{fallback && (answer
 			? <div className="whitespace-pre-wrap text-sm">{typeof answer.answer === "string" ? answer.answer : JSON.stringify(answer.answer, null, 2)}</div>
 			: <ToolContentResponse>{snapshot.input.question}</ToolContentResponse>)}

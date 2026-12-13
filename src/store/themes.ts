@@ -1,3 +1,4 @@
+import { assertWorkspaceWrite } from "../core/workspace-use.ts";
 /**
  * The custom-theme STORE (theme wave, 2026-11-04): `<id>.json` files under
  * config.themesDir() behind the core ThemeStore port. Files are re-validated
@@ -54,6 +55,7 @@ export const themeStore: ThemeStore = {
 
 	deleteTheme(id: string): void {
 		if (!isThemeId(id) || isBuiltinThemeId(id)) return;
+		assertWorkspaceWrite();
 		fs.rmSync(fileFor(id), { force: true });
 		removeLeftoverTemps(fileFor(id));
 	},

@@ -66,6 +66,8 @@ export async function runSubmitAgent<T>(opts: {
 	maxTurns?: number;
 	/** Debug: raw provider-event recording key (LH_PROVIDER_EVENTS=1). */
 	chatId?: string;
+	/** Sensitive previews must not enter either diagnostic recorder. */
+	disableCapture?: boolean;
 	/** Weak-model argument heal at pi's prepareArguments seam (runs BEFORE
 	 *  TypeBox validation — the sanctioned shim point). Identity by
 	 *  default; extraction wires healStringifiedArrays here. */
@@ -113,6 +115,7 @@ export async function runSubmitAgent<T>(opts: {
 			maxTurns: opts.maxTurns,
 			abortSignal: opts.signal,
 			chatId: opts.chatId,
+			disableCapture: opts.disableCapture,
 			onAssistantMessage: (message, step) =>
 				opts.onStep(
 					message.usage,

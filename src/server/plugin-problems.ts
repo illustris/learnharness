@@ -1,25 +1,31 @@
+import type { ChatRecord } from "../core/contracts/chat.ts";
 import { ChatInputError, type PluginProblemSubmissionInput } from "../core/input-events.ts";
 import { activeProblemOf, activeProblemOccurrenceOf, newMessageId, type LhMessage } from "../core/native-messages.ts";
 import { clonePluginQuestionJson, freezePluginQuestionValue, samePluginQuestionOccurrence } from "../core/plugin-questions.ts";
 import { preparePluginProblemSubmissionImages } from "../core/plugin-submissions.ts";
-import { validatePluginProblemSubmission, readPluginProblemSubmission, type PluginProblemSnapshot, type PluginProblemProcessingOutcome, type PluginProblemSubmission } from "../core/plugin-problems.ts";
+import { importedPluginProblem, validatePluginProblemSubmission, readPluginProblemSubmission, type PluginProblemSnapshot, type PluginProblemProcessingOutcome, type PluginProblemSubmission } from "../core/plugin-problems.ts";
 import type { PluginProblemResolution } from "./plugin-host.ts";
 
 export type ProblemTypeResolver = (pluginId: string, typeId: string, contractVersion: number) => PluginProblemResolution;
-export function requirePluginProblemTarget(record: { kind?: string; messages: readonly LhMessage[] }, input: Pick<PluginProblemSubmissionInput, "problemId" | "occurrence">): PluginProblemSnapshot {
+type ProblemRecord = Pick<ChatRecord, "archive"> & { messages: readonly LhMessage[]; kind?: string };
+type SubmissionRecord = ProblemRecord & Pick<ChatRecord, "id">;
+
+export function requirePluginProblemTarget(record: ProblemRecord, input: Pick<PluginProblemSubmissionInput, "problemId" | "occurrence">): PluginProblemSnapshot {
   const active = activeProblemOf(record.messages), occurrence = activeProblemOccurrenceOf(record.messages);
   if (record.kind !== "practice" || !active?.pluginProblem || active.pluginProblem.problemId !== input.problemId || !occurrence || !samePluginQuestionOccurrence(occurrence, input.occurrence))
     throw new ChatInputError("This problem is no longer active. Sync the saved session before trying again.");
+  if (record.archive && (record.archive.holdId || importedPluginProblem(record.messages, occurrence, record.archive.importedMessageIds)))
+    throw new ChatInputError("Problem unavailable");
   return active.pluginProblem;
 }
 export interface PreparedPluginProblemSubmission {
   snapshot: PluginProblemSnapshot;
   signal: AbortSignal;
   process?: (signal: AbortSignal) => Promise<PluginProblemProcessingOutcome>;
-  finish(record: { id: string; kind?: string; messages: LhMessage[] }, processing?: PluginProblemProcessingOutcome): LhMessage[];
+  finish(record: SubmissionRecord, processing?: PluginProblemProcessingOutcome): LhMessage[];
 }
 /** VALIDATE → optional PROCESS → SAVE → CONTINUE. Processing never concludes a problem. */
-export function preparePluginProblemSubmission(record: { id: string; kind?: string; messages: LhMessage[] }, input: PluginProblemSubmissionInput, resolve: ProblemTypeResolver): PreparedPluginProblemSubmission {
+export function preparePluginProblemSubmission(record: SubmissionRecord, input: PluginProblemSubmissionInput, resolve: ProblemTypeResolver): PreparedPluginProblemSubmission {
   const snapshot = requirePluginProblemTarget(record, input), chatId = record.id, captured = JSON.stringify(snapshot);
   const target = { problemId: snapshot.problemId, occurrence: freezePluginQuestionValue(clonePluginQuestionJson(input.occurrence)) as unknown as PluginProblemSubmissionInput["occurrence"] };
   const resolution = resolve(snapshot.pluginId, snapshot.typeId, snapshot.contractVersion);
@@ -65,8 +71,8 @@ export function preparePluginProblemSubmission(record: { id: string; kind?: stri
       return Object.freeze(outcome);
     } } : {}),
     finish(current, processing) {
-      requireAuthority(processingSignal);
       const pending = requirePluginProblemTarget(current, target);
+      requireAuthority(processingSignal);
       if (current.id !== chatId || JSON.stringify(pending) !== captured) throw new ChatInputError("This problem changed. Sync the saved session before trying again.");
       if (snapshot.requiresProcessing && !processingSettled) throw new ChatInputError("Submission processing has not completed");
       const envelope = readPluginProblemSubmission({ ...saved, ...(snapshot.requiresProcessing ? { processing } : {}), submittedAt: new Date().toISOString() });
@@ -77,9 +83,14 @@ export function preparePluginProblemSubmission(record: { id: string; kind?: stri
   };
 }
 /** Response-only readiness; disabled/missing/incompatible types never fall back to native thinking. */
-export function pluginProblemAvailabilityOf(record: { messages: readonly LhMessage[] }, resolve?: ProblemTypeResolver): { problemId: string; status: "available" | "unavailable" } | undefined {
+export function pluginProblemAvailabilityOf(record: ProblemRecord, resolve?: ProblemTypeResolver): { problemId: string; status: "available" | "unavailable" } | undefined {
   const snapshot = activeProblemOf(record.messages)?.pluginProblem;
   if (!snapshot) return undefined;
+  if (record.archive) {
+    const occurrence = activeProblemOccurrenceOf(record.messages);
+    if (record.archive.holdId || !occurrence || importedPluginProblem(record.messages, occurrence, record.archive.importedMessageIds))
+      return { problemId: snapshot.problemId, status: "unavailable" };
+  }
   let available = false;
   try {
     const current = resolve?.(snapshot.pluginId, snapshot.typeId, snapshot.contractVersion);

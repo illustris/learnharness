@@ -37,6 +37,17 @@ export function PromptSegmentDialog({ name, source, override, mode, returnFocusF
 	const dirty = editing && text !== (savedText ?? source);
 	const title = !editing ? "View default" : savedText === null ? "Add override" : "Edit override";
 
+	// A refreshed override is the new edit baseline. Never replace dirty text
+	// or let a retry activate a different version than the one reviewed.
+	const previousOverride = useRef(override);
+	useLayoutEffect(() => {
+		if (!editing || override === previousOverride.current) return;
+		previousOverride.current = override;
+		if (!dirty) setText(override ?? source);
+		setSavedText(override);
+		if (override !== savedText) setActivationFailed(false);
+	}, [editing, override, source, dirty, savedText]);
+
 	useLayoutEffect(() => {
 		if (confirmDiscard) keepEditing.current?.focus();
 		else if (returningToDraft.current) {

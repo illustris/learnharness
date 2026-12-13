@@ -12,6 +12,7 @@ import { nativeSubscriptionError } from "../agent/subscription-stream.ts";
 import { chatGPTStreamError } from "../agent/chatgpt-stream.ts";
 import { SubscriptionRequestCycle, type SubscriptionDispatchLifecycle } from "../agent/subscription-request-cycle.ts";
 import { reconstructRequestCause } from "../core/native-messages.ts";
+import { claimWorkspaceUse, withWorkspaceUse } from "../core/workspace-use.ts";
 import { createJobRunner } from "../agent/subagents/runner.ts";
 import { createExtractionPipeline } from "../agent/subagents/extraction.ts";
 import type { ModelRole } from "../../config.ts";
@@ -34,7 +35,8 @@ import { collectToolCallIds } from "./pi/call-ids.ts";
 import { providerEventNote } from "../agent/provider-events.ts";
 import { effectiveConversationSpec, effectiveSettings, inferenceSettings, stores } from "./stores.ts";
 import { getPluginAgentContributions, getPluginHost } from "./plugins.ts";
-import { preparePluginQuestionSubmission, reconcilePluginQuestionCompatibility, type QuestionTypeResolver } from "./plugin-questions.ts";
+import { preparePluginQuestionSubmission, reconcilePluginQuestionCompatibility, requirePluginQuestionTarget, type QuestionTypeResolver } from "./plugin-questions.ts";
+import { archiveHeldResponse } from "./learning-archives/holds.ts";
 import { searchAvailable, searchProvider } from "./search.ts";
 import { prepareSubmissionImages, prepareSubmissionImageChannels, prepareProblemSubmissionImageChannels, submissionImagePolicyKey } from "./submission-images.ts";
 import { preparePluginProblemSubmission, requirePluginProblemTarget, type ProblemTypeResolver } from "./plugin-problems.ts";
@@ -54,7 +56,7 @@ import { sideChats, type SideChatService } from "./side-chat.ts";
 import { SIDE_CONTEXT_BUDGET_ERROR, sideBudgetRetryDrops, sideContextWindow } from "./side-context-budget.ts";
 import { registerTurn, rememberTurnFailure, unregisterTurn } from "./turn-runs.ts";
 import { persistTurn, triggerExtraction, TurnPersistenceError } from "./turn-service.ts";
-import { hasProbeDone, hasUnresolvedQuestion, pendingPluginQuestionOf, pluginQuestionCallsOf, questionCallsOf } from "../core/native-messages.ts";
+import { hasProbeDone, hasUnresolvedQuestion, pluginQuestionCallsOf, questionCallsOf } from "../core/native-messages.ts";
 import { samePluginQuestionOccurrence } from "../core/plugin-questions.ts";
 import { composeInstructions } from "../agent/teacher-agent.ts";
 import { ensureCompacted, kickCompaction, effectiveThresholdTokens, projectedContextTokens, compactionInFlight } from "./compaction.ts";
@@ -107,6 +109,7 @@ function settlementErrorText(error: unknown): string {
 }
 
 const jobRunner = createJobRunner({
+	claimWorkspaceUse,
 	chatStore: stores.chatStore,
 	jobStore: stores.jobStore,
 	deliver: deliverJobResult,
@@ -134,6 +137,7 @@ const jobRunner = createJobRunner({
  *  (/api/graph/import) hit the same single-flight registry. */
 export const extraction = createExtractionPipeline({
 	...stores,
+	claimWorkspaceUse,
 	getChunkTokens: () => effectiveSettings().graph.extractionChunkTokens,
 	stageProvider: (role) => resolveStageProvider(role),
 	prepareStages: () => {
@@ -160,8 +164,7 @@ export const extraction = createExtractionPipeline({
 // re-spawns orphaned sub-agent loops through THIS runner.
 setTurnRunner(async (chatId, input) => {
 	const res = await handleChatInput(chatId, input);
-	// Drive the stream to completion server-side — nobody else will read it,
-	// and onFinish (persist, extraction, endTurn) only runs when it drains.
+	// Consume the acknowledgement, not the detached turn's lifetime.
 	await res.arrayBuffer().catch(() => undefined);
 	return res.status;
 });
@@ -189,7 +192,10 @@ function retentionForSlot(slot: ModelSlotName) {
 	return () => inferenceSettings().record?.models?.[slot]?.cacheRetention;
 }
 
-setJobRespawn((jobId) => void jobRunner.runJob(jobId));
+function spawnJob(jobId: string, input?: Parameters<typeof jobRunner.runJob>[1]): void {
+	void jobRunner.runJob(jobId, input).catch((error) => console.error(`[job ${jobId}] runner failed:`, error));
+}
+setJobRespawn((jobId) => spawnJob(jobId));
 // The learner-filesystem policy (file-access wave): every tool registry is
 // built in this composition root, so the seam is installed here — the
 // tools read it fresh per call (allowed folders + the app's private paths).
@@ -232,11 +238,23 @@ export async function handleChatInput(
 	buildAgent?: (opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent,
 	sideContext: Pick<SideChatService, "snapshot"> = sideChats,
 ): Promise<Response> {
+	// The wake pipeline need not have an HTTP parent. Cover every preflight
+	// and launch exit; runPiTurn takes its own claim before we acknowledge.
+	return withWorkspaceUse(() => startTurn(chatId, input, buildAgent, sideContext));
+}
+
+async function startTurn(
+	chatId: string,
+	input: TurnInput,
+	buildAgent: Parameters<typeof handleChatInput>[2],
+	sideContext: Pick<SideChatService, "snapshot">,
+): Promise<Response> {
 	await reconcilePluginQuestionCompatibility(stores.chatStore, chatId);
 	const initialRecord = stores.chatStore.getChat(chatId);
 	if (!initialRecord) {
 		return Response.json({ error: "Unknown chat" }, { status: 404 });
 	}
+	if (initialRecord.archive?.holdId) return archiveHeldResponse();
 	let record = initialRecord;
 
 	const capturedSession = { createdAt: record.createdAt, kind: record.kind };
@@ -245,11 +263,7 @@ export async function handleChatInput(
 		assertPluginQuestionInputAllowed(record.messages, input);
 		if (input.type !== "steers") assertNativeSubmissionTarget(record.messages, input);
 		if (input.type === "plugin-problem-submission") requirePluginProblemTarget(record, input);
-		if (input.type === "plugin-question-answer") {
-			const pending = pendingPluginQuestionOf(record.messages);
-			if (!pending || pending.questionId !== input.questionId || !samePluginQuestionOccurrence(pending.occurrence, input.occurrence))
-				throw new ChatInputError("This question is no longer pending. Sync the saved session before trying again.");
-		}
+		if (input.type === "plugin-question-answer") requirePluginQuestionTarget(record, input);
 	}
 	catch (err) {
 		if (err instanceof ChatInputError) return Response.json({ error: err.message }, { status: 400 });
@@ -417,8 +431,7 @@ export async function handleChatInput(
 						// history + raw side cargo, never a guessed result or an early
 						// plugin callback. The exact assembled request is checked later.
 						if (input.type === "plugin-question-answer") {
-							const pending = pendingPluginQuestionOf(current.messages);
-							if (!pending || pending.questionId !== input.questionId || !samePluginQuestionOccurrence(pending.occurrence, input.occurrence)) return current.messages;
+							const pending = requirePluginQuestionTarget(current, input);
 							if (questionCallsOf(current.messages).length || pluginQuestionCallsOf(current.messages).some(call =>
 								(call.status === "answerable" || call.status === "unreadable") && !samePluginQuestionOccurrence(call.occurrence, pending.occurrence))) return current.messages;
 						} else {
@@ -454,6 +467,7 @@ export async function handleChatInput(
 	}
 	const compactedRecord = stores.chatStore.getChat(chatId);
 	if (!compactedRecord) return Response.json({ error: "Unknown chat" }, { status: 404 });
+	if (compactedRecord.archive?.holdId) return archiveHeldResponse();
 	record = compactedRecord;
 	// Final admission seam: every image/preflight await is over. Resolve via
 	// the SAME conversation chain, never a parallel role catalog. No await
@@ -472,10 +486,7 @@ export async function handleChatInput(
 			assertPluginQuestionInputAllowed(record.messages, input);
 			if (input.type !== "steers") assertNativeSubmissionTarget(record.messages, input);
 			if (input.type === "plugin-problem-submission") requirePluginProblemTarget(record, input);
-			if (input.type === "plugin-question-answer") {
-				const pending = pendingPluginQuestionOf(record.messages);
-				if (!pending || pending.questionId !== input.questionId || !samePluginQuestionOccurrence(pending.occurrence, input.occurrence)) return false;
-			}
+			if (input.type === "plugin-question-answer") requirePluginQuestionTarget(record, input);
 		} catch { return false; }
 		return true;
 	};
@@ -522,7 +533,7 @@ export async function handleChatInput(
 		if ((input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") && isTurnRunning(chatId))
 			return Response.json({ error: "A turn is already running for this session" }, { status: 409 });
 		if (input.type === "plugin-question-answer" || input.type === "plugin-problem-submission") {
-			const questionSubmission = input.type === "plugin-question-answer" ? preparePluginQuestionSubmission({ id: chatId, messages: record.messages }, input, questionResolver!) : undefined;
+			const questionSubmission = input.type === "plugin-question-answer" ? preparePluginQuestionSubmission(record, input, questionResolver!) : undefined;
 			const problemSubmission = input.type === "plugin-problem-submission" ? preparePluginProblemSubmission(record, input, problemResolver!) : undefined;
 			const submission = questionSubmission ?? problemSubmission!;
 			const work = questionSubmission?.grade ?? problemSubmission?.process;
@@ -535,13 +546,14 @@ export async function handleChatInput(
 				// No captured history may be written after asynchronous plugin processing.
 				const current = stores.chatStore.getChat(chatId);
 				if (!current || !preparation.isCurrent()) return staleSubmission();
+				if (current.archive?.holdId) return archiveHeldResponse();
 				record = current;
 				// Admission pins this submission's model/provider. Later picker
 				// changes apply to the next request, not to this accepted work.
 				if (!submissionIsCurrent(false)) return staleSubmission();
 				preparation.signal.throwIfAborted();
-				appends = submission.finish({ id: chatId, kind: record.kind, messages: record.messages }, outcome);
-			} else appends = submission.finish({ id: chatId, kind: record.kind, messages: record.messages });
+				appends = submission.finish(record, outcome);
+			} else appends = submission.finish(record);
 		} else appends = input.type === "steers"
 			? input.steers.filter((s) => !steerDelivered(record.messages, s.id))
 			: inputAppends(record, input);
@@ -767,7 +779,7 @@ export async function handleChatInput(
 						jobs: {
 							chatId,
 							jobStore: stores.jobStore,
-							spawn: (job, input) => void jobRunner.runJob(job.id, input),
+							spawn: (job, input) => spawnJob(job.id, input),
 							searchAvailable,
 						},
 						...(graphToolsEnabled(effective) ? { graph: { chatStore: stores.chatStore, graphStore: stores.graphStore } } : {}),
@@ -780,7 +792,7 @@ export async function handleChatInput(
 						chatId,
 						chatStore: stores.chatStore,
 						jobStore: stores.jobStore,
-						spawn: (job, input) => void jobRunner.runJob(job.id, input),
+						spawn: (job, input) => spawnJob(job.id, input),
 						// The registry drop's signal (2026-09-20): no live engine
 						// = no research tool in the teacher's registry.
 						searchAvailable,
@@ -796,7 +808,7 @@ export async function handleChatInput(
 						// dispatch (owner ruling — phase-omnipresent), so its ctx
 						// needs the same job wiring as the teacher's.
 						jobStore: stores.jobStore,
-						spawn: (job, input) => void jobRunner.runJob(job.id, input),
+						spawn: (job, input) => spawnJob(job.id, input),
 						searchAvailable,
 						// The map reader (wave 7): the prober reads the learner's
 						// knowledge graph through tools when the gate opens —
@@ -829,6 +841,9 @@ export async function handleChatInput(
 		// JSONL event stream with the record's turns; no-op unless
 		// LH_PROVIDER_EVENTS=1.
 		providerEventNote(chatId, "turn", `run start (base: ${agentMessages.length} messages)`);
+		// A staged wake also waits for admission. A loop rejection before
+		// finishNativeCycle must not strand that waiter or its workspace use.
+		const failedLaunch = stagedAutomatic ? Promise.withResolvers<boolean>() : undefined;
 		const handle = runPiTurn({
 			agent: constructed,
 			requestCycle,
@@ -853,6 +868,7 @@ export async function handleChatInput(
 			// route through here: they ride the error-result path and reach the
 			// transcript directly (the retry context the model saw).
 			onError: (error) => {
+				failedLaunch?.resolve(requestCycle?.dispatched ?? false);
 				if (conversation.provider === "chatgpt") return chatGPTStreamError(String(error));
 				if (isSubscriptionProvider(conversation.provider)) return nativeSubscriptionError(conversation.provider, String(error));
 				console.error(`[chat ${chatId}] turn error:`, error);
@@ -941,14 +957,14 @@ export async function handleChatInput(
 				// fixtures; the service itself is pinned directly).
 				if (process.env.NODE_ENV !== "test" && !pendingSideBudgetError && (!requestCycle || requestCycle.dispatched))
 					kickCompaction(() => {
+						const freshRecord = stores.chatStore.getChat(chatId);
+						if (!freshRecord || freshRecord.archive?.holdId) return null;
 						const fresh = effectiveSettings();
-						const spec = effectiveConversationSpec(stores.chatStore.getChat(chatId)?.settings);
+						const spec = effectiveConversationSpec(freshRecord.settings);
 						if (!spec || !connectionBackgroundAllowed(spec.provider)) return null;
 						let kickEngine: PiEngine;
 						try { kickEngine = piEngineForSpec(spec, true, undefined, retentionForSlot("strong")); } catch { return null; }
 						const kickModelId = `${kickEngine.model.provider}:${kickEngine.model.id}`;
-						const freshRecord = stores.chatStore.getChat(chatId);
-						if (!freshRecord) return null;
 						return {
 							chatStore: stores.chatStore,
 							engine: kickEngine,
@@ -983,7 +999,9 @@ export async function handleChatInput(
 		// grading and the canonical save, then closes before teacher output. The
 		// turn itself is a server-side process (ruling 2026-09-25) — it never
 		// needed this connection, only a view did.
-		if (stagedAutomatic && requestCycle && !(await requestCycle.admission)) return Response.json({ error: "Automatic follow-up remains deferred in its queue." }, { status: 403 });
+		if (failedLaunch && requestCycle && !(await Promise.race([requestCycle.admission, failedLaunch.promise]))) {
+			return Response.json({ error: "Automatic follow-up remains deferred in its queue." }, { status: 403 });
+		}
 		return Response.json({ ok: true });
 	} catch (err) {
 		console.error(`[chat ${chatId}] turn failed to start:`, err);

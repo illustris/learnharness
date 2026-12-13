@@ -1,5 +1,7 @@
 /** Native ack-now/result-steer-later adapter. Workers own execution and canonical outcomes. */
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { claimWorkspaceUse, withWorkspaceUse } from "../core/workspace-use.ts";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { Static, TSchema } from "typebox";
 import { buildJobFailureSteer, buildSubagentSteer, type JobRecord, type SteerMessage } from "../core/contracts/jobs.ts";
@@ -86,7 +88,7 @@ async function notifyFailure(job: JobRecord, error: string, deps: JobDeliveryDep
 export function createPluginBackgroundTool<T extends TSchema>(deps: PluginBackgroundToolDeps<T>): AgentTool<T> {
 	const { definition, context, workers, jobStore } = deps;
 	const { workerId, prepare, format, ...native } = definition;
-	return { ...native, execute: async (toolCallId, input, executionSignal) => {
+	return { ...native, execute: (toolCallId, input, executionSignal) => withWorkspaceUse(async () => {
 		const known = jobStore.findJobByToolCallId(context.chatId, toolCallId);
 		if (known) return acknowledge(known);
 		const preacceptSignal = executionSignal ? AbortSignal.any([executionSignal, deps.signal]) : deps.signal;
@@ -118,13 +120,14 @@ export function createPluginBackgroundTool<T extends TSchema>(deps: PluginBackgr
 		} catch (error) { workers.cancel(snapshot.id); throw error; }
 		const controller = new AbortController();
 		deps.registerAbort(job.id, controller);
+		// A terminal task (even a replay of an already accepted request) can
+		// still owe a presentation write. Take ownership before subscribe, which
+		// can call back synchronously; do not wait for parked session delivery.
+		const release = claimWorkspaceUse();
 		let terminal = false;
 		let unsubscribe: (() => void) | undefined;
 		controller.signal.addEventListener("abort", () => { if (!terminal) workers.cancel(snapshot.id); }, { once: true });
 		const finish = async (outcome: PluginTaskOutcome): Promise<void> => {
-			if (terminal) return;
-			terminal = true;
-			unsubscribe?.();
 			let result = fallback(job, outcome);
 			try {
 				// Learner abort already owns its separate durable notice. Keep the
@@ -163,38 +166,50 @@ export function createPluginBackgroundTool<T extends TSchema>(deps: PluginBackgr
 					deliver(saved, saved.result as PluginBackgroundResult, deps);
 				} else await notifyFailure(job, `Background result persistence failed: ${reason(error)}`, deps);
 			}
-			finally { deps.unregisterAbort(job.id); }
+		};
+		const settle = async (write: () => Promise<void>) => {
+			if (terminal) return;
+			terminal = true;
+			try {
+				unsubscribe?.();
+				await write();
+			} catch (error) {
+				console.error(`[plugin job ${job.id}] outcome delivery failed:`, error);
+			} finally {
+				try { deps.unregisterAbort(job.id); } finally { release(); }
+			}
 		};
 		try {
-			const update = (task: PluginTaskRecord) => {
+			const update = AsyncLocalStorage.bind((task: PluginTaskRecord) => {
 				if (terminal) return;
 				jobStore.updateJob(job.id, { usage: task.usage, ...(jobStore.getJob(job.id)?.status === "running" ? { activity: task.activity ?? task.status } : {}) });
 				const outcome = taskOutcome(task);
-				if (outcome) void finish(outcome);
-			};
+				if (outcome) void settle(() => finish(outcome));
+			});
 			unsubscribe = workers.subscribe(snapshot.id, update);
+			// Already terminal on synchronous subscription: settle owns the write,
+			// but the unsubscribe handle wasn't available to it yet.
+			if (terminal) { unsubscribe(); return acknowledge(job); }
 			// Subscription is ephemeral progress only. The canonical waiter also
 			// settles on disposal, when progress listeners may already be cleared.
-			void workers.wait(snapshot.id).then(finish, async (error: unknown) => {
-				if (terminal) return;
-				terminal = true;
-				unsubscribe?.();
-				try { await notifyFailure(job, `Worker outcome unavailable: ${reason(error)}`, deps); }
-				finally { deps.unregisterAbort(job.id); }
-			}).catch((error: unknown) => { console.error(`[plugin job ${job.id}] outcome delivery failed:`, error); });
+			void workers.wait(snapshot.id).then(
+				outcome => settle(() => finish(outcome)),
+				(error: unknown) => settle(() => notifyFailure(job, `Worker outcome unavailable: ${reason(error)}`, deps)),
+			);
 			update(workers.get(snapshot.id));
-			if (terminal) unsubscribe();
 		} catch (error) {
 			// A linkage/subscription failure is not a worker failure.
-			unsubscribe?.();
-			void notifyFailure(job, `Worker dispatch linkage failed: ${reason(error)}`, deps).finally(() => deps.unregisterAbort(job.id));
+			void settle(() => notifyFailure(job, `Worker dispatch linkage failed: ${reason(error)}`, deps));
 		}
 		return acknowledge(job);
-	} };
+	}) };
 }
 
 /** Recovery never calls the plugin, prepares input, or respawns tools/tasks. */
-export async function recoverPluginBackgroundJob(job: JobRecord, deps: PluginBackgroundRecoveryDeps): Promise<void> {
+export function recoverPluginBackgroundJob(job: JobRecord, deps: PluginBackgroundRecoveryDeps): Promise<void> {
+	return withWorkspaceUse(() => recover(job, deps));
+}
+async function recover(job: JobRecord, deps: PluginBackgroundRecoveryDeps): Promise<void> {
 	if (job.kind !== "plugin" || (job.status !== "running" && !(job.delivery?.kind === "result" && job.delivery.status === "pending"))) return;
 	const controller = new AbortController();
 	deps.registerAbort(job.id, controller);

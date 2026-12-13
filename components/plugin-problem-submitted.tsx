@@ -8,6 +8,7 @@ import { usePlugins } from "./plugins";
 import { problemMountContext } from "./plugin-problem-dock";
 import { ThinkingBlock } from "./thinking-block";
 import { SubmittedImages } from "./submitted-images";
+import { useImportedPart } from "./imported-part-context";
 
 export function PluginProblemSubmitted(props: { data: unknown; snapshot?: PluginProblemSnapshot | null; chatId: string }) {
   const { snapshot } = usePlugins();
@@ -24,7 +25,8 @@ function SubmittedBody({ submitted, snapshot, chatId, registration }: { submitte
   const root = useRef<HTMLDivElement>(null), header = useRef<HTMLSpanElement>(null), footer = useRef<HTMLDivElement>(null);
   const [failed, setFailed] = useState(false);
   const bound = snapshot?.problemId === submitted.problemId && snapshot.pluginId === submitted.pluginId && snapshot.typeId === submitted.typeId && snapshot.contractVersion === submitted.contractVersion;
-  const mount = bound ? registration?.renderer.mountSubmitted : undefined;
+  const imported = useImportedPart();
+  const mount = bound && !imported ? registration?.renderer.mountSubmitted : undefined;
   useEffect(() => {
     setFailed(false);
     if (!mount || !snapshot || !root.current) return;

@@ -63,3 +63,13 @@ test("independent plugin-data and provider-debug filename producers retain their
 		for (const call of matched) assert.ok(ignored(call), `${relative}: runtime data must not be traced`);
 	}
 });
+
+test("archive inventory and staging paths never become deployment assets", () => {
+	for (const layer of ["store", "server"]) {
+		const dir = `src/${layer}/learning-archives`;
+		for (const name of fs.readdirSync(new URL(`../${dir}`, import.meta.url)).filter(n => n.endsWith(".ts"))) {
+			const { file, calls, ignored } = paths(`${dir}/${name}`);
+			for (const call of calls) assert.ok(ignored(call), `Runtime path must not ship: ${call.getText(file)}`);
+		}
+	}
+});

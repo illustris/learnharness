@@ -13,6 +13,8 @@ import type { PluginAgentRecordStore } from "../core/ports.ts";
 export type { PluginAgentRecordStore } from "../core/ports.ts";
 export interface PluginAgentServiceDeps {
 	store: PluginAgentRecordStore;
+	/** The host reserves the workspace before accepting an input, not after send returns. */
+	claimWorkspaceUse?: () => () => void;
 	engineFor(model: PluginModelSpec, purpose: PluginCallPurpose): Promise<PiEngine> | PiEngine;
 	onUsage?: (model: PluginModelSpec, usage: Usage) => void;
 	signal?: AbortSignal;
@@ -137,7 +139,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 		s.partial = undefined;
 		commit(s, { ...s.record, status: s.record.pending.length ? "waiting" : "interrupted", error: "Run cancelled" });
 	};
-	const launch = (s: Session, d: PluginAgentDefinition, purpose: PluginCallPurpose) => {
+	const launch = (s: Session, d: PluginAgentDefinition, purpose: PluginCallPurpose, release?: () => void) => {
 		const run: Run = { controller: new AbortController(), cancelled: false };
 		s.run = run; // Reserve the writer before engine resolution or any other await.
 		const active = () => {
@@ -255,6 +257,8 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			} finally {
 				if (s.run === run) s.run = undefined;
 				if (!disposed) { s.partial = undefined; notify(s); }
+				// A terminal notification can synchronously start another writer.
+				if (release) queueMicrotask(release);
 			}
 		})();
 	};
@@ -268,8 +272,14 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 		if (s.run) throw new Error("Plugin agent session is busy");
 		return true;
 	};
-	const accepted = (s: Session, options: PluginAgentInputOptions, patch: Partial<PluginAgentRecord>) => {
-		commit(s, { ...s.record, ...patch, error: undefined, acceptedInputs: [...s.record.acceptedInputs, options.requestId] });
+	const accepted = (s: Session, options: PluginAgentInputOptions, patch: Partial<PluginAgentRecord>, fallback: PluginCallPurpose = "user") => {
+		const d = definition(s);
+		const release = deps.claimWorkspaceUse?.();
+		try {
+			commit(s, { ...s.record, ...patch, error: undefined, acceptedInputs: [...s.record.acceptedInputs, options.requestId] });
+		} catch (error) { release?.(); throw error; }
+		if (patch.status === "running") launch(s, d, options.purpose ?? fallback, release);
+		else release?.(); // A partial answer has no detached writer.
 	};
 	const service: PluginAgentService = {
 		register(input) {
@@ -304,7 +314,8 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			const now = new Date().toISOString();
 			const s: Session = { listeners: new Set(), record: { version: 1, id: randomUUID(), definitionId,
 				createdAt: now, updatedAt: now, messages: [], pending: [], status: "idle", acceptedInputs: [] } };
-			commit(s, s.record);
+			const release = deps.claimWorkspaceUse?.();
+			try { commit(s, s.record); } finally { release?.(); }
 			sessions.set(s.record.id, s);
 			return snapshot(s);
 		},
@@ -316,7 +327,6 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			if (typeof text !== "string" || !text.trim()) throw new Error("Explicit nonempty prompt required");
 			if (s.record.pending.length) throw new Error("External inputs are pending; answer all pending calls before sending");
 			accepted(s, options, { status: "running", messages: [...s.record.messages, { role: "user", content: text, timestamp: Date.now() }] });
-			launch(s, definition(s), options.purpose ?? "user");
 			return snapshot(s);
 		},
 		async answer(id, toolCallId, value, options) {
@@ -344,7 +354,6 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			messages.splice(insertion < 0 ? messages.length : insertion, 0, { role: "toolResult", toolCallId, toolName: tool.name,
 				content: result.content, details: result.details === undefined ? undefined : JSON.parse(JSON.stringify(result.details)), usage: result.usage, isError: false, timestamp: Date.now() });
 			accepted(s, options, { messages, pending: remaining, status: remaining.length ? "waiting" : "running" });
-			if (!remaining.length) launch(s, d, options.purpose ?? "user");
 			return snapshot(s);
 		},
 		async run(id, options) {
@@ -353,8 +362,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			if (s.record.pending.length) throw new Error("External inputs are pending; answer all pending calls before resuming");
 			modelHistory(s.record.messages); // Reject unsafe side-effect replay before acceptance.
 			if (!s.record.messages.length || s.record.messages.at(-1)?.role === "assistant") throw new Error("No runnable persisted input; use .send(id, explicitPrompt, {requestId, purpose:'background'}) to start a task");
-			accepted(s, options, { status: "running" });
-			launch(s, definition(s), options.purpose ?? "background");
+			accepted(s, options, { status: "running" }, "background");
 			return snapshot(s);
 		},
 		abort(id) { open(); cancel(session(id)); },

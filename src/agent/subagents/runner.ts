@@ -21,6 +21,7 @@ import {
 	type VisualResult,
 	type VisualToolInput,
 } from "../../core/contracts.ts";
+import { scopedId } from "../../core/user-context.ts";
 import { registerJobAbort, unregisterJobAbort } from "./aborts.ts";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -69,6 +70,8 @@ export const pdfModelOverride: { current?: PiEngine } = {};
 type JobToolInput = ResearchToolInput | DemoToolInput | VisualToolInput | PdfToolInput;
 
 export interface JobRunnerDeps {
+	/** Synchronous admission before the spawning turn or recovery pass exits. */
+	claimWorkspaceUse?: () => () => void;
 	chatStore: ChatStore;
 	jobStore: JobStore;
 	/**
@@ -101,7 +104,7 @@ export interface JobRunnerDeps {
 }
 
 export interface JobRunner {
-	/** Run one job's sub-agent loop to completion (background; never throws).
+	/** Run one job's sub-agent loop to completion (background).
 	 *  The tool input rides along from dispatch (the spawn fires mid-stream,
 	 *  before the tool part is persisted). Recovery reads saved job input,
 	 *  with transcript fallback for legacy jobs. Delivery is not awaited. */
@@ -138,7 +141,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 	 * then writes through the job store so the poll sees progress). */
 	const usageTotals = new Map<string, JobUsage>();
 
-	function makeLoopContext(jobId: string, engine: PiEngine): LoopContext {
+	function makeLoopContext(jobId: string, usageKey: string, engine: PiEngine): LoopContext {
 		const chatId = jobStore.getJob(jobId)?.chatId;
 		// Provider-qualified stamp: the engine's actual model — the only
 		// thing that ran (BYOK: no config-pin fallback stamps exist).
@@ -152,8 +155,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 			abortSignal: controller.signal,
 			chatId,
 			onUsage: (step) => {
-				const next = accumulateJobUsage(usageTotals.get(jobId), model, step);
-				usageTotals.set(jobId, next);
+				const next = accumulateJobUsage(usageTotals.get(usageKey), model, step);
+				usageTotals.set(usageKey, next);
 				jobStore.updateJob(jobId, { usage: next }); // merge patch — status untouched
 			},
 		};
@@ -195,6 +198,12 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 	};
 
 	async function runJob(jobId: string, input?: JobToolInput): Promise<void> {
+		const release = deps.claimWorkspaceUse?.();
+		try { await runClaimedJob(jobId, input); }
+		finally { release?.(); }
+	}
+
+	async function runClaimedJob(jobId: string, input?: JobToolInput): Promise<void> {
 		const job = jobStore.getJob(jobId);
 		if (!job) {
 			console.error(`[job ${jobId}] not found — nothing to run`);
@@ -275,16 +284,17 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 			await refuse(keyRefusal.error);
 			return;
 		}
+		const usageKey = scopedId(jobId);
 		try {
-			await run(jobId, engine, input, makeLoopContext(jobId, engine));
+			await run(jobId, engine, input, makeLoopContext(jobId, usageKey, engine));
 		} finally {
 			unregisterJobAbort(jobId);
 			// The last usage write may have been mid-flight when the loop died;
 			// persist what was folded (the abort path patches only status, so
 			// this never resurrects an aborted job — merge patch).
-			const usage = usageTotals.get(jobId);
+			const usage = usageTotals.get(usageKey);
+			usageTotals.delete(usageKey);
 			if (usage) jobStore.updateJob(jobId, { usage });
-			usageTotals.delete(jobId);
 		}
 	}
 

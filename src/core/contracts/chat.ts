@@ -51,10 +51,24 @@ export interface ChatRecord {
 	 * supported version. Reads refuse records stamped newer than this build
 	 * so a downgraded app cannot rewrite an unsupported record. */
 	version?: number;
+	/** Local provenance only. Never accepted from a portable archive. */
+	archive?: ArchivedHistory;
 }
 
 /** The chat record format this build writes and understands. */
 export const CURRENT_CHAT_VERSION = 2;
+export const ARCHIVED_CHAT_VERSION = 3;
+export interface ArchivedHistory {
+	holdId?: string;
+	importedMessageIds: string[];
+	importedJobIds: string[];
+	savedSchemas?: Array<{
+		messageId: string;
+		contentIndex: number;
+		field: "questionSchema" | "answerSchema" | "problemSchema" | "submissionSchema";
+		value: unknown;
+	}>;
+}
 
 /** Per-session model and thinking choices for native conversation agents.
  * Each absent field falls back independently to the strong model slot; no
@@ -124,6 +138,8 @@ export interface SideChatAnchor {
  *  thread is replayed to the side model as user/assistant text turns. */
 export interface SideChatMessage {
 	id: string;
+	/** Browser response only; never copied into the stored conversation. */
+	imported?: true;
 	role: "user" | "assistant";
 	/** The learner's question, or the side answer (markdown). */
 	text: string;
@@ -357,6 +373,7 @@ export interface ShowImageDetails {
 export interface ArtifactPartProps {
 	part: {
 		type: string;
+		imported?: boolean;
 		state: string;
 		toolCallId: string;
 		input?: unknown;

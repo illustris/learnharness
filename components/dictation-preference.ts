@@ -5,7 +5,7 @@ import {
 	FACTORY_SETTINGS, isDictationLanguage, sanitizeUserSettings,
 	type DictationLanguage, type UserSettings,
 } from "@/src/core";
-import { notifySettingsSaved, onSettingsSaved } from "@/components/settings-signal";
+import { notifySettingsSaved, onSettingsSaved, settingsRevision } from "@/components/settings-signal";
 
 const INITIAL = { language: undefined as DictationLanguage | undefined, saving: false, error: null as string | null };
 
@@ -25,7 +25,10 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 	};
 
 	function load(refresh = false): Promise<DictationLanguage> {
-		if (writing) return getLanguage();
+		if (writing) {
+			if (refresh) { revision++; needsRead = true; }
+			return getLanguage();
+		}
 		if (reading && !refresh) return reading;
 		if (!refresh && !needsRead && snapshot.language !== undefined) return Promise.resolve(snapshot.language);
 		const version = ++revision;
@@ -58,7 +61,7 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 	function save(language: DictationLanguage): Promise<boolean> {
 		// A different selection must never inherit the previous write's success.
 		if (writing || snapshot.language === undefined) return Promise.resolve(false);
-		revision++;
+		const version = ++revision;
 		reading = null;
 		writing = Promise.resolve().then(async () => {
 			try {
@@ -68,6 +71,7 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 				});
 				if (!res.ok) throw new Error();
 				const body = await res.json() as { settings: UserSettings };
+				if (version !== revision) return false;
 				const confirmed = body.settings?.dictation?.language;
 				if (!isDictationLanguage(confirmed)) throw new Error();
 				needsRead = false;
@@ -75,6 +79,7 @@ export function createDictationLanguageStore(request: typeof fetch, saved: () =>
 				saved();
 				return true;
 			} catch {
+				if (version !== revision) return false;
 				publish({ error: "Could not save dictation language. Try again." });
 				return false;
 			} finally {
@@ -112,16 +117,22 @@ const store = createDictationLanguageStore((...args) => fetch(...args), () => {
 });
 let readers = 0;
 let stopSignals: (() => void) | undefined;
+let lastRevision = 0;
 
 function subscribe(listener: () => void) {
 	const off = store.subscribe(listener);
 	if (readers++ === 0) {
 		stopSignals = onSettingsSaved((section) => {
-			if (section === "dictation" && !announcingSave) void store.load(true).catch(() => {});
+			if (section !== "dictation") return;
+			lastRevision = settingsRevision(section);
+			if (!announcingSave) void store.load(true).catch(() => {});
 		});
-		// A confirmed preference lives for the window, not the page. Navigation
-		// and reopening Settings must not add a new network failure point.
-		void store.getLanguage().catch(() => {});
+		// Reuse a confirmed language across navigation unless an import or
+		// reconnect invalidated it while no dictation control was mounted.
+		const revision = settingsRevision("dictation");
+		const missed = revision !== lastRevision;
+		lastRevision = revision;
+		void (missed ? store.load(true) : store.getLanguage()).catch(() => {});
 	}
 	return () => { off(); if (--readers === 0) { stopSignals?.(); stopSignals = undefined; } };
 }

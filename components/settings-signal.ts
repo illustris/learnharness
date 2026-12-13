@@ -22,9 +22,16 @@ export const SETTINGS_SAVED_EVENT = "lh:settings-saved";
 // the zero-keys pill and the setup dialog's auto-advance.
 export type SettingsSection = "general" | "keys" | "agent" | "models" | "appearance" | "graph" | "compaction" | "dictation" | "claudeCode";
 
+// Window-lifetime caches can outlive all of their mounted readers.
+const revisions: Partial<Record<SettingsSection, number>> = {};
+export function settingsRevision(section: SettingsSection): number {
+	return revisions[section] ?? 0;
+}
+
 /** Writers call this after the PUT resolves ok — never before (a failed
  *  write notifies nothing; the record is unchanged). */
 export function notifySettingsSaved(section: SettingsSection): void {
+	revisions[section] = settingsRevision(section) + 1;
 	window.dispatchEvent(
 		new CustomEvent(SETTINGS_SAVED_EVENT, { detail: { section } }),
 	);

@@ -1,3 +1,4 @@
+import { assertWorkspaceWrite } from "../core/workspace-use.ts";
 /**
  * The prompt-override STORE (settings-storage wave, 2026-09-19; P2
  * reconciliation same day): the override-file CRUD behind the core port —
@@ -80,6 +81,7 @@ export const promptOverrides: PromptOverrideStore = {
 	deleteOverride(segmentPath: string): void {
 		if (!isValidSegmentPath(segmentPath)) return;
 		try {
+			assertWorkspaceWrite();
 			fs.unlinkSync(overrideFileFor(segmentPath));
 		} catch {
 			// absent already = done

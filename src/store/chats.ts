@@ -14,7 +14,9 @@ import { userPaths } from "../../config.ts";
 import { emit } from "../core/event-bus.ts";
 import type { ChatStore } from "../core/ports.ts";
 import type { ChatRecord, ChatSettings, ChatSummary, ExtractionRunUsage, ImageSnapshot, PlanTree, SideChatThread, TurnUsage } from "../core/contracts.ts";
-import { CURRENT_CHAT_VERSION } from "../core/contracts.ts";
+import { assertWorkspaceWrite } from "../core/workspace-use.ts";
+import { ARCHIVED_CHAT_VERSION, CURRENT_CHAT_VERSION } from "../core/contracts.ts";
+import { validProvenance } from "./learning-archives/provenance.ts";
 import type { LhMessage } from "../core/native-messages.ts";
 import { activeProblemOf, danglingQuestionOf } from "../core/native-messages.ts";
 import { phaseAt3Lh } from "../core/phases.ts";
@@ -57,7 +59,9 @@ function createChat(title: string, kind?: "practice"): ChatRecord {
  *  lazy migration means existing files only get stamped on their next write.
  *  A future-version guard lives on the read side (getChat). */
 function writeChat(record: ChatRecord): void {
-	writeFileAtomicSync(chatFile(record.id), JSON.stringify({ ...record, version: CURRENT_CHAT_VERSION }, null, "\t"), { allowInPlaceFallback: true });
+	const version = record.archive ? ARCHIVED_CHAT_VERSION : CURRENT_CHAT_VERSION;
+	writeFileAtomicSync(chatFile(record.id), JSON.stringify({ ...record, version }, null, "\t"),
+		record.archive ? { mode: 0o600 } : { allowInPlaceFallback: true });
 }
 
 function getChat(id: string): ChatRecord | null {
@@ -71,6 +75,8 @@ function getChat(id: string): ChatRecord | null {
 	// this build (the downgrade scenario) reads as absent, never misparsed —
 	// the next read-modify-write must not rewrite what it doesn't understand.
 	const v = (parsed as { version?: unknown }).version;
+	if (v === ARCHIVED_CHAT_VERSION) return validProvenance(parsed as ChatRecord) ? parsed as ChatRecord : null;
+	if ((parsed as ChatRecord).archive !== undefined) return null;
 	if (typeof v === "number" && v > CURRENT_CHAT_VERSION) {
 		console.error(`[chat ${id}] record stamped with schema version ${v} > ${CURRENT_CHAT_VERSION} — this app build is older; refusing to read it`);
 		return null;
@@ -86,7 +92,7 @@ function listChats(): ChatSummary[] {
 			.filter((f) => f.endsWith(".json"))
 			.map((f) => getChat(f.slice(0, -5)))
 			.filter((r): r is ChatRecord => r !== null)
-			.map(({ messages, tree, turns, extractions, imageSnapshots: _imageSnapshots, sideChats: _sideChats, ...summary }) => {
+			.map(({ messages, tree, turns, extractions, imageSnapshots: _imageSnapshots, sideChats: _sideChats, archive: _archive, ...summary }) => {
 				// Per-record isolation (Wave B): a record whose messages fail the
 				// projection (e.g. pre-Wave-B UIMessage-format scratch — the
 				// zero-back-compat wipe makes these "corrupt") must not blank the
@@ -209,6 +215,7 @@ function renameChat(id: string, title: string): ChatRecord {
  *  choreography (core/graph-deletion.ts), not the store's. */
 function deleteChat(id: string): boolean {
 	try {
+		assertWorkspaceWrite();
 		fs.unlinkSync(chatFile(id));
 		removeLeftoverTemps(chatFile(id));
 		emit("chats-changed", {}); // only a real removal — the present-entry law
@@ -241,6 +248,15 @@ function updateSideChats(id: string, update: (threads: SideChatThread[]) => Side
 	else delete record.sideChats;
 	writeChat(record);
 	return next;
+}
+
+/** Synchronous compare-and-clear, with no intermediate event or scheduling. */
+export function clearArchiveHold(record: ChatRecord, holdId: string): ChatRecord {
+	if (!record.archive || record.archive.holdId !== holdId) throw new Error("Stale archive hold");
+	const { holdId: _hold, ...archive } = record.archive;
+	const released = { ...record, archive };
+	writeChat(released);
+	return released;
 }
 
 export const chatStore: ChatStore = {

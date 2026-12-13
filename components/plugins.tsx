@@ -7,11 +7,13 @@ import { useNotifyHub } from "@/components/server-events";
 import { PluginFrontendManager, type PluginHost, type PluginMount, type PluginSnapshot } from "@/components/plugin-manager";
 import { createPluginUiStore, PluginUiHost } from "@/components/plugin-ui-host";
 import { BUILTIN_MERMAID_LANGUAGE, reservedToolRendererNames } from "@/components/plugin-renderers";
+import { useImportedPart } from "./imported-part-context";
 
 const EMPTY: PluginSnapshot = { plugins: [], codeBlocks: [], toolRenderers: [], directory: "", conflicts: [], loading: true, refreshing: false };
 const emptySubscribe = () => () => {};
 const emptySnapshot = () => EMPTY;
-const PluginsContext = createContext<{ manager: PluginFrontendManager | null; snapshot: PluginSnapshot; uiStore: ReturnType<typeof createPluginUiStore> | null }>({ manager: null, snapshot: EMPTY, uiStore: null });
+const noPlugins = { manager: null, snapshot: EMPTY, uiStore: null };
+const PluginsContext = createContext<{ manager: PluginFrontendManager | null; snapshot: PluginSnapshot; uiStore: ReturnType<typeof createPluginUiStore> | null }>(noPlugins);
 
 /** A deferred last-release makes React StrictMode's setup/cleanup/setup one
  * activation lifetime, while a genuine provider teardown still disposes. */
@@ -102,7 +104,10 @@ export function PluginsProvider({ children }: { children: ReactNode }) {
 			if (type === "plugin-message") manager.notify(payload as Parameters<typeof manager.notify>[0]);
 			else manager.appEvent({ type, ...payload } as ServerEvent);
 		}));
-		offs.push(hub.onResync(() => manager.resync()));
+		offs.push(hub.onResync(({ reason }) => {
+			// Imports already reach onAppEvent and cannot change installed plugins.
+			if (reason === "open" || reason === "reconnect") manager.resync();
+		}));
 		return () => { for (const off of offs) off(); };
 	}, [hub, manager]);
 	const snapshot = useSyncExternalStore(manager?.subscribe ?? emptySubscribe, manager?.getSnapshot ?? emptySnapshot, emptySnapshot);
@@ -111,7 +116,12 @@ export function PluginsProvider({ children }: { children: ReactNode }) {
 
 /** Missing-provider fallback is intentional: existing sidebar render tests and
  * independent shells don't need plugin infrastructure to render. */
-export function usePlugins() { return useContext(PluginsContext); }
+export function usePlugins() {
+	const plugins = useContext(PluginsContext);
+	// Imported descendants must not consult registrations, even if this window
+	// has the corresponding tool, worker or question type installed.
+	return useImportedPart() ? noPlugins : plugins;
+}
 
 /** Render inside SettingsDialogProvider: host widgets keep the real app contexts. */
 export function PluginWidgets() {

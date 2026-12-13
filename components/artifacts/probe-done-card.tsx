@@ -3,6 +3,7 @@
 import { ChevronRightIcon, ClipboardCheckIcon } from "lucide-react";
 import { ToolContentResponse } from "@/components/ai-elements/message";
 import { parseProbeDoneInput, type ProbeDoneResult } from "@/src/core";
+import { ImportedPartContext, useImportedPart } from "../imported-part-context";
 
 /**
  * The probe conclusion card (docs/archive/probe-teach-split.md §2): renders the
@@ -23,7 +24,8 @@ import { parseProbeDoneInput, type ProbeDoneResult } from "@/src/core";
  * Native disclosure state is local to this mounted card, not persisted.
  * Refusals, malformed calls and the writing fallback remain visible/plain.
  */
-export function ProbeDoneCard({ part }: { part: { input?: unknown; output?: unknown; state?: unknown } }) {
+export function ProbeDoneCard({ part }: { part: { input?: unknown; output?: unknown; state?: unknown; imported?: boolean } }) {
+	const imported = useImportedPart(part);
 	const output = part.output as ProbeDoneResult | undefined;
 	const state = typeof part.state === "string" ? part.state : "";
 
@@ -68,6 +70,7 @@ export function ProbeDoneCard({ part }: { part: { input?: unknown; output?: unkn
 				</span>
 				<ChevronRightIcon className="size-3 shrink-0 opacity-50 transition-transform group-open:rotate-90" />
 			</summary>
+			<ImportedPartContext.Provider value={imported}>
 			<div className="divide-y">
 				{strands.map((s, i) => (
 					<div key={i} className="px-3 py-2">
@@ -81,6 +84,7 @@ export function ProbeDoneCard({ part }: { part: { input?: unknown; output?: unkn
 					</div>
 				)}
 			</div>
+			</ImportedPartContext.Provider>
 		</details>
 	);
 }

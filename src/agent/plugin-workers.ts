@@ -18,6 +18,8 @@ export type PluginWorkerActivityMetadata = Pick<PluginTaskRecord,
 
 export interface PluginWorkerServiceDeps {
 	store: PluginTaskRecordStore;
+	/** Injected by the host; the task outlives both its caller and its views. */
+	claimWorkspaceUse?: () => () => void;
 	engineFor(model: PluginModelSpec, purpose: PluginCallPurpose, options?: PluginInferenceOptions): PiEngine | Promise<PiEngine>;
 	onUsage?: (model: PluginModelSpec, usage: Usage) => void;
 	signal?: AbortSignal;
@@ -150,7 +152,7 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 	};
 	const expired = (t: Task) => t.record.timeoutMs !== undefined && Date.now() - Date.parse(t.record.createdAt) >= t.record.timeoutMs;
 	const timeoutError: PluginTaskError = { code: "timeout", message: "Worker task timed out" };
-	const execute = async (t: Task, d: PluginWorkerDefinition) => {
+	const execute = async (t: Task, d: PluginWorkerDefinition, release?: () => void) => {
 		const active = () => {
 			if (disposed || t.closed || t.poisoned || t.controller.signal.aborted || t.record.status !== "running") throw t.poisoned ?? new Error("Task is no longer running");
 			if (expired(t)) { finish(t, "failed", timeoutError); throw new Error(timeoutError.message); }
@@ -245,6 +247,10 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 		} finally {
 			if (t.flush) clearTimeout(t.flush); t.flush = undefined; t.partial = undefined;
 			t.closed = true; notify(t);
+			// submit_result wakes waiters before native tool-result checkpoints.
+			// Flashcards also applies the outcome in a waiter microtask, including
+			// on failure. Let those callbacks run before relinquishing ownership.
+			if (release) queueMicrotask(release);
 		}
 	};
 	const service: PluginWorkerService = {
@@ -270,8 +276,9 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 			const record: PluginTaskRecord = { ...options, version: 1, id: randomUUID(), definitionId, createdAt: now, updatedAt: now, status: "queued", messages: [{ role: "user", content: options.prompt, timestamp: Date.now() }], turns: 0 };
 			// A post-rename fsync failure has an uncertain durable outcome. Stop
 			// further acceptance rather than risking duplicate request identities.
+			const release = deps.claimWorkspaceUse?.();
 			try { deps.store.save(clone(record)); }
-			catch (error) { acceptanceError = new Error(`Plugin task acceptance storage failed: ${text(error)}`); throw acceptanceError; }
+			catch (error) { release?.(); acceptanceError = new Error(`Plugin task acceptance storage failed: ${text(error)}`); throw acceptanceError; }
 			const t: Task = { record, controller: new AbortController(), listeners: new Set(), waiters: new Set() }; tasks.set(record.id, t);
 			if (options.timeoutMs !== undefined) {
 				const schedule = () => {
@@ -285,7 +292,7 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 				};
 				schedule();
 			}
-			notify(t); queueMicrotask(() => { void execute(t, d); });
+			notify(t); queueMicrotask(() => { void execute(t, d, release); });
 			return snapshot(t);
 		},
 		list() { return [...tasks.values()].map(snapshot); },

@@ -5,6 +5,7 @@ import { useActivity } from "@/components/activity-dock";
 import { usePopoverDismiss } from "@/components/popover-dismiss";
 import { INTERACTION_LAYER_Z_BASE } from "@/components/host-dialog";
 import { useSettingsSaved } from "@/components/settings-signal";
+import { useServerResync } from "@/components/server-events";
 import { formatTokens } from "@/components/usage-format";
 import { Hint } from "@/components/ui/hint";
 import { timeAgo } from "@/components/sidebar";
@@ -132,7 +133,7 @@ function useCoverageLoader(chatId: string, apply: (next: SessionCoverage | null)
 		sessionRef.current = session;
 		return () => { sessionRef.current = null; };
 	}, [chatId]);
-	return useCallback(() => {
+	const load = useCallback(() => {
 		const session = sessionRef.current;
 		if (!session) return Promise.resolve();
 		const read = async () => {
@@ -153,6 +154,12 @@ function useCoverageLoader(chatId: string, apply: (next: SessionCoverage | null)
 		session.queued = session.active.then(start);
 		return session.queued;
 	}, [chatId, apply]);
+	useServerResync(() => {
+		// An imported coverage ledger can change without a running extraction.
+		sessionRef.current = { active: null, queued: null };
+		void load();
+	});
+	return load;
 }
 
 // ─── The sidebar context menu's coverage block ──────────────────────────────

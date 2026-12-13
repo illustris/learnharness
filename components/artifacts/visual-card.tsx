@@ -11,6 +11,7 @@ import { DispatchCard } from "@/components/artifacts/dispatch-card";
 import { SvgImage } from "@/components/artifacts/svg-image";
 import { embedLearnerImage, type ArtifactPartProps, type VisualResult } from "@/src/core";
 import { useImageSnapshot } from "./use-image-snapshot";
+import { useImportedPart } from "../imported-part-context";
 
 /**
  * Visual artifact card (W6 → ack protocol): the tool part's output is the
@@ -52,6 +53,7 @@ export function VisualOutputCard({
 	initialInverted?: boolean;
 }) {
 	const result = output as VisualResult | undefined;
+	const imported = useImportedPart();
 	const snapshot = useImageSnapshot(result?.image?.snapshotId);
 	const svg = result?.image && snapshot.image ? embedLearnerImage(result.svg, snapshot.image) : result?.svg ?? "";
 	const overlay = useSessionMermaid();
@@ -153,7 +155,7 @@ export function VisualOutputCard({
 							discIcon={<InvertDiscIcon className="size-3" />}
 						/>
 					)}
-					<button
+					{!imported && <button
 						type="button"
 						aria-label="Download figure as SVG"
 						title="Download as SVG"
@@ -162,7 +164,7 @@ export function VisualOutputCard({
 						className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
 					>
 						<DownloadIcon className="size-3.5" />
-					</button>
+					</button>}
 					{overlay && (
 						<button
 							type="button"

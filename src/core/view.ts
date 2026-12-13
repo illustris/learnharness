@@ -34,9 +34,9 @@
 
 import type { AssistantMessage, ImageContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { LhMarkerMessage, LhMessage } from "./native-messages.ts";
-import { modelSolutionForConclude, PRACTICE_CONCLUDE_TOOL, problemInputForConclude, SEND_TO_USER_TOOL, sendToUserText, pluginQuestionResultMatches } from "./native-messages.ts";
+import { PRACTICE_CONCLUDE_TOOL, problemPoseForConclude, SEND_TO_USER_TOOL, sendToUserText, pluginQuestionResultMatches } from "./native-messages.ts";
 import { readPluginQuestionMessageAnnotation, readPluginQuestionCancellation, type PluginQuestionAnnotationRead } from "./plugin-questions.ts";
-import { pluginProblemForCall, type PluginProblemSnapshot } from "./plugin-problems.ts";
+import { importedPluginProblem, pluginProblemForCall, type PluginProblemSnapshot } from "./plugin-problems.ts";
 import { activeCompactionOf, type CompactionDetails } from "./compaction.ts";
 import { QUESTION_TOOLS } from "./pending.ts";
 import type { SubagentArtifactData, SubagentResultMeta } from "./contracts/jobs.ts";
@@ -48,6 +48,8 @@ import type { PlanBlockData } from "./contracts/chat.ts";
  * fields remain unknown through the index signature and require narrowing. */
 export interface LhViewPart extends Record<string, unknown> {
 	type: string;
+	/** Any displayed input/result from archive history requires host-only rendering. */
+	imported?: boolean;
 	id?: string;
 	text?: string;
 	state?: string;
@@ -139,11 +141,11 @@ function lastSuccessfulPlanInit(parts: LhViewPart[]): number {
 
 /** Project the native record (+ live turn working list) into the client's
  *  view messages. Pure: the same input always projects to the same list. */
-export function projectView(messages: readonly LhMessage[], live?: LiveTurnState): LhViewMessage[] {
+export function projectView(messages: readonly LhMessage[], live?: LiveTurnState, importedMessageIds?: ReadonlySet<string>): LhViewMessage[] {
 	const out: LhViewMessage[] = [];
 	// Output calls become text rather than tool parts, so read settled
 	// failures up front: a failed call must retain the normal error path.
-	const outputErrors = new Map<string, ToolResultMessage>();
+	const outputErrors = new Map<string, LhMessage & ToolResultMessage>();
 	for (const message of messages) {
 		if (message.role === "toolResult" && message.toolName === SEND_TO_USER_TOOL && message.isError) {
 			outputErrors.set(message.toolCallId, message);
@@ -186,6 +188,7 @@ export function projectView(messages: readonly LhMessage[], live?: LiveTurnState
 
 	for (const m of messages) {
 		const role = (m as { role?: string }).role;
+		const imported = importedMessageIds?.has(m.id);
 
 		if (compaction && m.id === compaction.details.firstKeptMessageId) {
 			out.push({
@@ -194,6 +197,7 @@ export function projectView(messages: readonly LhMessage[], live?: LiveTurnState
 				parts: [
 					{
 						type: "data-compaction-cut",
+						...(importedMessageIds?.has(compaction.id) && { imported: true }),
 						id: `cc_${compaction.id}`,
 						data: { content: compaction.content, details: compaction.details },
 					},
@@ -208,17 +212,22 @@ export function projectView(messages: readonly LhMessage[], live?: LiveTurnState
 				if (block.type === "image") return [{ ...block as ImageContent }];
 				return [];
 			});
+			if (imported) for (const part of parts) part.imported = true;
 			out.push({ id: m.id, role: "user", parts });
 			continue;
 		}
 
 		if (role === "custom") {
-			projectMarker(m as LhMarkerMessage, out);
+			const before = out.length;
+			projectMarker(m as LhMarkerMessage, out, imported);
+			if (imported && out.length > before) for (const part of out[before]!.parts) part.imported = true;
 			continue;
 		}
 
 		if (role === "toolResult") {
-			applyResultTo(findToolPart(m as LhMessage & ToolResultMessage), m as ToolResultMessage);
+			const part = findToolPart(m as LhMessage & ToolResultMessage);
+			if (part && imported) part.imported = true;
+			applyResultTo(part, m as ToolResultMessage);
 			continue;
 		}
 
@@ -259,8 +268,13 @@ export function projectView(messages: readonly LhMessage[], live?: LiveTurnState
 						continue;
 					}
 					const part = toolPartOf(block, live, streamingMessage);
-					const pluginProblem = pluginProblemForCall(messages, { messageId: m.id, contentIndex, toolCallId: block.id, toolName: block.name });
-					if (pluginProblem) { part.pluginProblem = pluginProblem; part.input = pluginProblem.input; }
+					const occurrence = { messageId: m.id, contentIndex, toolCallId: block.id, toolName: block.name };
+					const pluginProblem = pluginProblemForCall(messages, occurrence);
+					if (pluginProblem) {
+						part.pluginProblem = pluginProblem;
+						part.input = pluginProblem.input;
+						if (importedMessageIds?.size && importedPluginProblem(messages, occurrence, importedMessageIds)) part.imported = true;
+					}
 					if ((QUESTION_TOOLS as readonly string[]).includes(block.name)) {
 						part.sourceMessageId = m.id;
 						part.sourceContentIndex = contentIndex;
@@ -270,7 +284,10 @@ export function projectView(messages: readonly LhMessage[], live?: LiveTurnState
 						// the provider error/abort UI already owns that outcome.
 						if (assistant.stopReason === "error" || assistant.stopReason === "aborted") continue;
 						const error = outputErrors.get(block.id);
-						if (error) applyResult(part, error);
+						if (error) {
+							applyResult(part, error);
+							if (importedMessageIds?.has(error.id)) part.imported = true;
+						}
 						if (part.state === "output-error") {
 							rest.push(part);
 						} else {
@@ -287,8 +304,11 @@ export function projectView(messages: readonly LhMessage[], live?: LiveTurnState
 					// hero of a conclude card is the modelSolution committed at POSE
 					// time — a record fold, enriched here so the card renders pure.
 					if (block.name === PRACTICE_CONCLUDE_TOOL) {
-						part.reveal = modelSolutionForConclude(messages, block.id);
-						part.problemInput = problemInputForConclude(messages, block.id);
+						const pose = problemPoseForConclude(messages, block.id);
+						part.problemInput = pose?.input;
+						part.reveal = typeof pose?.input?.modelSolution === "string" ? pose.input.modelSolution : undefined;
+						// A local continuation can reveal a solution from an imported pose or ACK.
+						if (pose && importedMessageIds?.size && importedPluginProblem(messages, pose.occurrence, importedMessageIds)) part.imported = true;
 					}
 					rest.push(part);
 				}
@@ -309,12 +329,14 @@ export function projectView(messages: readonly LhMessage[], live?: LiveTurnState
 					continue;
 				}
 			}
+			parts.unshift({ type: "step-start", sourceMessageId: m.id });
+			if (imported) for (const part of parts) part.imported = true;
 			const group = lastAssistant();
 			if (group) {
 				// Same group: the step separator renders between the steps.
-				group.parts.push({ type: "step-start", sourceMessageId: m.id }, ...parts);
+				group.parts.push(...parts);
 			} else {
-				out.push({ id: m.id, role: "assistant", parts: [{ type: "step-start", sourceMessageId: m.id }, ...parts] });
+				out.push({ id: m.id, role: "assistant", parts });
 			}
 			continue;
 		}
@@ -408,7 +430,7 @@ function applyResultTo(part: LhViewPart | undefined, result: ToolResultMessage):
 }
 
 /** A marker's projected message (handoff/steers) or splice (plan block). */
-function projectMarker(marker: LhMarkerMessage, out: LhViewMessage[]): void {
+function projectMarker(marker: LhMarkerMessage, out: LhViewMessage[], imported?: boolean): void {
 	switch (marker.customType) {
 		case "graph-context": {
 			// The session's map context (owner, 2026-10-04): user-side —
@@ -526,7 +548,7 @@ function projectMarker(marker: LhMarkerMessage, out: LhViewMessage[]): void {
 			const idx = lastSuccessfulPlanInit(group.parts);
 			if (idx === -1) return;
 			const { block } = marker.details as { planCallId: string; block: PlanBlockData };
-			group.parts.splice(idx + 1, 0, { type: "data-plan-block", id: marker.id, data: block });
+			group.parts.splice(idx + 1, 0, { type: "data-plan-block", id: marker.id, data: block, ...(imported && { imported: true }) });
 			return;
 		}
 	}

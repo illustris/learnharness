@@ -19,7 +19,8 @@ import { OPENING_PROMPT_FAILURE } from "@/components/opening-prompt";
 import { PathInput } from "@/components/path-input";
 import { AttachFilesButton } from "@/components/attach-files-button";
 import { SessionStarter } from "@/components/start-session";
-import type { TurnUsage } from "@/src/core";
+import { resolveSettings, type TurnUsage, type UserSettings } from "@/src/core";
+import { useSettingsSaved } from "./settings-signal";
 
 /**
  * Home — the knowledge graph is the main view, full-bleed edge to edge
@@ -33,8 +34,7 @@ export function Home({
 }: {
 	initialConfigured: boolean;
 	/** GRAPH RENDERING off (owner, 2026-10-06): the home's main view is
-	 * the chains view, not the canvas. Read server-side per navigation —
-	 * changing the setting applies on the next visit home. */
+	 * the chains view, not the canvas. Seeded server-side per navigation. */
 	rendering?: boolean;
 }) {
 	const controller = useOptionalInteractionLayers();
@@ -44,6 +44,24 @@ export function Home({
 	const surfaceTarget = usePageSurfaceBoundary({ active: pathname === "/", viewKey: "/", bodyRef });
 	const chromeStyle = useSurfaceChromeStyle(surfaceTarget);
 	const [folderFilterSlot, setFolderFilterSlot] = useState<HTMLElement | null>(null);
+	const [showGraph, setShowGraph] = useState(rendering);
+	const graphPreference = useRef<AbortController | null>(null);
+	useEffect(() => {
+		setShowGraph(rendering);
+		return () => graphPreference.current?.abort();
+	}, [rendering]);
+	useSettingsSaved(section => {
+		if (section !== "graph") return;
+		graphPreference.current?.abort();
+		const request = new AbortController();
+		graphPreference.current = request;
+		void fetch("/api/settings", { signal: request.signal, cache: "no-store" })
+			.then(res => res.ok ? res.json() as Promise<{ settings: UserSettings | null }> : null)
+			.then(body => {
+				if (!request.signal.aborted && body && "settings" in body) setShowGraph(resolveSettings(body.settings).graph.rendering);
+			})
+			.catch(() => { /* retain the current view */ });
+	});
 	const [topic, setTopic] = useState("");
 	/* The topic MIRROR ("nothing gets lost" round, 2026-10-01 — same
 	 * mechanics as the chat composer, owner's consistency ruling): a
@@ -188,7 +206,7 @@ export function Home({
 			    untouched, and the chain table stays behind its button. */}
 			<div ref={bodyRef} className="absolute inset-0">
 			<main className="absolute inset-0">
-				{rendering ? (
+				{showGraph ? (
 					<GraphView
 						folderFilterSlot={folderFilterSlot}
 						chainSelectOpen={chainSelectOpen}

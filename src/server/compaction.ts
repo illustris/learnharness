@@ -47,6 +47,7 @@ import {
 } from "../core/index.ts";
 import { emit } from "../core/event-bus.ts";
 import { scopedId } from "../core/user-context.ts";
+import { withWorkspaceUse } from "../core/workspace-use.ts";
 import type { ChatStore } from "../core/ports.ts";
 import type { PiEngine } from "../agent/models.ts";
 import { runSubagent } from "../agent/subagents/pi-run.ts";
@@ -193,7 +194,7 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 	// already-running compaction is still awaited by every preflight.
 	if (isTurnRunning(chatId)) return;
 	const record = deps.chatStore.getChat(chatId);
-	if (!record) return;
+	if (!record || record.archive?.holdId) return;
 	const messages = record.messages;
 	const model = deps.includeReasoning ? deps.engine.model : undefined;
 	const tokensBefore = projectedContextTokens(deps.projectMessages?.(record) ?? messages, deps.systemPromptTokens, model);
@@ -268,6 +269,7 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		// matches compacting first and acting after (#518).
 		const current = deps.chatStore.getChat(chatId);
 		if (!current) throw new Error(`Chat not found: ${chatId}`);
+		if (current.archive?.holdId) return;
 		const end = messages.length;
 		deps.chatStore.saveMessages(chatId, [...current.messages.slice(0, end), marker, ...current.messages.slice(end)]);
 		// The money channel: the summary is a real model call on the
@@ -302,13 +304,26 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 	}
 }
 
+function startCompaction(deps: CompactionDeps, chatId: string, key: string): Promise<void> {
+	const inFlight = state().inFlight;
+	const run: Promise<void> = compact(deps, chatId).finally(() => {
+		if (inFlight.get(key) === run) inFlight.delete(key);
+	});
+	inFlight.set(key, run);
+	return run;
+}
+
 /**
  * The gate + trigger in one: await any in-flight compaction, then — if
  * the record is STILL over threshold — run one synchronously (the
  * caller's request waits; the owner's structural-gate ruling). Idempotent
  * under concurrency through the registry mutex.
  */
-export async function ensureCompacted(deps: CompactionDeps, chatId: string): Promise<void> {
+export function ensureCompacted(deps: CompactionDeps, chatId: string): Promise<void> {
+	return withWorkspaceUse(() => checkCompaction(deps, chatId));
+}
+
+async function checkCompaction(deps: CompactionDeps, chatId: string): Promise<void> {
 	// Resolved before the first await: the cleanup closure below must use the
 	// same key even once the request scope is gone.
 	const key = scopedId(chatId);
@@ -325,9 +340,8 @@ export async function ensureCompacted(deps: CompactionDeps, chatId: string): Pro
 		await concurrent;
 		return;
 	}
-	if (deps.canStart?.() === false) return;
 	const record = deps.chatStore.getChat(chatId);
-	if (!record) return;
+	if (!record || record.archive?.holdId || deps.canStart?.() === false) return;
 	const model = deps.includeReasoning ? deps.engine.model : undefined;
 	if (projectedContextTokens(deps.projectMessages?.(record) ?? record.messages, deps.systemPromptTokens, model) <= deps.thresholdTokens) return;
 	const admitted = state().inFlight.get(key);
@@ -335,13 +349,7 @@ export async function ensureCompacted(deps: CompactionDeps, chatId: string): Pro
 		await admitted;
 		return;
 	}
-	const run = compact(deps, chatId);
-	state().inFlight.set(key, run);
-	try {
-		await run;
-	} finally {
-		if (state().inFlight.get(key) === run) state().inFlight.delete(key);
-	}
+	return startCompaction(deps, chatId, key);
 }
 
 /**
@@ -353,16 +361,16 @@ export async function ensureCompacted(deps: CompactionDeps, chatId: string): Pro
  * whatever this leaves running.
  */
 export function kickCompaction(buildDeps: () => CompactionDeps | null, chatId: string): void {
-	const key = scopedId(chatId);
-	if (state().inFlight.has(key)) return;
-	const deps = buildDeps();
-	if (!deps || deps.canStart?.() === false) return;
-	const record = deps.chatStore.getChat(chatId);
-	if (!record) return;
-	if (projectedContextTokens(record.messages, deps.systemPromptTokens, deps.includeReasoning ? deps.engine.model : undefined) <= deps.thresholdTokens) return;
-	const run = compact(deps, chatId);
-	state().inFlight.set(key, run);
-	void run.finally(() => {
-		if (state().inFlight.get(key) === run) state().inFlight.delete(key);
-	});
+	// Enter before the settling turn releases. Return the *cleanup* promise
+	// to the coordinator even though the caller never waits for a kick.
+	void withWorkspaceUse(() => {
+		const key = scopedId(chatId);
+		if (state().inFlight.has(key)) return;
+		const deps = buildDeps();
+		if (!deps) return;
+		const record = deps.chatStore.getChat(chatId);
+		if (!record || record.archive?.holdId || deps.canStart?.() === false) return;
+		if (projectedContextTokens(record.messages, deps.systemPromptTokens, deps.includeReasoning ? deps.engine.model : undefined) <= deps.thresholdTokens) return;
+		return startCompaction(deps, chatId, key);
+	}).catch((error) => console.error(`[chat ${chatId}] compaction kick failed:`, error));
 }

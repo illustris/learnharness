@@ -2,7 +2,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { authFile, usersDir } from "../../../config.ts";
+import { authFile, dataRoot, usersDir } from "../../../config.ts";
 import { scopedUser, userDirectoryName } from "../../core/user-context.ts";
 import { comparisonPath, guardSourcePath, isWithin, realSourcePath as realOrMissing, resolvePolicy, type ResolvedFileAccessPolicy } from "./file-access.ts";
 
@@ -181,7 +181,10 @@ function sourcePathCheck(home = os.homedir()): (absolute: string) => boolean {
 	const files = credentialFiles(authFile()).map(protectedRealPath);
 	const credentialDir = protectedRealPath(path.dirname(authFile()));
 	const otherUsers = otherUserDataGuard();
+	const archives = path.join(/* turbopackIgnore: true */ dataRoot(), ".learning-archives");
+	const privateRoot = protectedRealPath(archives);
 	return (absolute) => isSensitivePath(absolute, home) ||
+		isWithin(absolute, archives, true) || isWithin(absolute, privateRoot, true) ||
 		homeRoots.some((p) => isWithin(absolute, p, true)) ||
 		files.some((p) => isWithin(absolute, p)) || isCredentialTemp(absolute, credentialDir, path.basename(comparisonPath(authFile()))) ||
 		(otherUsers?.(absolute) ?? false);

@@ -8,6 +8,7 @@ import { NodePickerControl } from "@/components/composer-actions";
 import { HostDialog } from "@/components/host-dialog";
 import { InteractionLayerOwner, useInteractionLayer, useInteractionLayers, useOptionalInteractionLayers, type InteractionLayer, type OpeningLease } from "@/components/interaction-layers";
 import { HostContentRootContext, HostRouteLifetimeContext, type HostRouteLifetime } from "./host-content-root";
+import { useNotifyHub, useServerResync } from "./server-events";
 
 /** One replaceable selector slot in the shared controller, not a private stack. */
 const PICKER_SLOT = "knowledge-picker";
@@ -74,6 +75,8 @@ export function PluginKnowledgePicker({ value, onChange, disabled, signal, onErr
 	const presented = useRef<OpeningLease | null>(null);
 	const waitingForRetirement = useRef(false);
 	const graphCache = useRef<GraphSnapshot | null>(null);
+	const hub = useNotifyHub();
+	const cachedRevision = useRef<AbortSignal | undefined>(undefined);
 	const trigger = useRef<HTMLButtonElement>(null);
 	const pending = useRef<AbortController | null>(null);
 	const alive = useRef(false);
@@ -160,7 +163,12 @@ export function PluginKnowledgePicker({ value, onChange, disabled, signal, onErr
 		source.route?.signal.addEventListener("abort", abortOrigin, { once: true });
 		detachOriginAbort.current = () => source.route?.signal.removeEventListener("abort", abortOrigin);
 		lease.current = owner;
-		if (graphCache.current) { promote(); return; }
+		// A retained, hidden widget may not have been subscribed during import.
+		if (graphCache.current && !cachedRevision.current?.aborted) { promote(); return; }
+		graphCache.current = null;
+		loadGraph(owner);
+	};
+	const loadGraph = (owner: OpeningLease) => {
 		const request = new AbortController();
 		pending.current = request;
 		void (async () => {
@@ -170,6 +178,7 @@ export function PluginKnowledgePicker({ value, onChange, disabled, signal, onErr
 				const graph = await response.json() as GraphSnapshot;
 				if (!alive.current || signal.aborted || request.signal.aborted || pending.current !== request || latest.current.disabled || !owner.owns()) return;
 				graphCache.current = graph; setSnapshot(graph); promote();
+				cachedRevision.current = hub?.revision();
 			} catch (error) {
 				if (alive.current && !signal.aborted && !request.signal.aborted && pending.current === request && owner.owns()) {
 					close(); latest.current.onError(error);
@@ -177,6 +186,13 @@ export function PluginKnowledgePicker({ value, onChange, disabled, signal, onErr
 			} finally { if (pending.current === request) pending.current = null; }
 		})();
 	};
+	useServerResync(({ reason }) => {
+		if (reason === "open") return;
+		graphCache.current = null;
+		cancelLoad();
+		const owner = lease.current;
+		if (owner?.owns()) loadGraph(owner);
+	});
 
 	const table = snapshot && <ChainTableOverlay
 		open={visible} registerInteraction={false} pickerChrome

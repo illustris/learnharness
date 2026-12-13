@@ -6,6 +6,10 @@
  * live-only delivery limitation.
  */
 
+/** Only names of portable preferences cross the notification channel. */
+export const IMPORT_SETTINGS_SECTIONS = ["appearance", "dictation", "graph", "compaction", "models", "agent"] as const;
+export type ImportSettingsSection = typeof IMPORT_SETTINGS_SECTIONS[number];
+
 /** The core event vocabulary plus the namespaced plugin extension channel. */
 export interface ServerEvents {
 	/** A native conversation turn began server-side, including sends, wake
@@ -23,6 +27,8 @@ export interface ServerEvents {
 	"chats-changed": Record<string, never>;
 	/** Source inventory, display names, or organizational folders changed. */
 	"sources-changed": Record<string, never>;
+	/** A committed workspace import. Re-read durable state, never reload the window. */
+	"workspace-imported": { sections: ImportSettingsSection[] };
 	/** Web subscription state changed. No account or credential data on the bus. */
 	"subscriptions-changed": Record<string, never>;
 	/** A chat's record changed WITHOUT a turn (the silent dismissal write).
@@ -55,6 +61,7 @@ export const SERVER_EVENT_TYPES = [
 	"activity-changed",
 	"chats-changed",
 	"sources-changed",
+	"workspace-imported",
 	"subscriptions-changed",
 	"record-changed",
 	"compaction-changed",

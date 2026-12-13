@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { Chat } from "@/components/chat";
-import { compactionInFlight, effectiveSlotsConfigured, getChat, isTurnRunning, turnFailure, withUserPage } from "@/src/server";
+import { archivePresentation, compactionInFlight, effectiveSlotsConfigured, getChat, isTurnRunning, turnFailure, withUserPage } from "@/src/server";
 
 export const dynamic = "force-dynamic";
 
@@ -29,6 +29,7 @@ export default withUserPage(async function ChatPage({
 			// derived app-side (core/view.ts projectView; GET serves the same
 			// native messages).
 			initialMessages={chat.messages}
+			{...archivePresentation(chat)}
 			initialError={turnFailure(chat.id)}
 			initialConfigured={effectiveSlotsConfigured()}
 			initialPrompt={prompt}

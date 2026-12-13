@@ -3,6 +3,7 @@
 import { createContext, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 import { useChatSession } from "@/components/session";
+import { ImportedPartContext } from "./imported-part-context";
 import { usePlugins } from "./plugins";
 import { PluginSubmissionRunner, SubmissionModelEpoch, type SubmissionAttempt } from "./plugin-submission-runner";
 import { submissionImages, type BuiltinSubmissionCapture, type PrepareBuiltinSubmission, type PrepareThinkingSubmission, type PreparePluginQuestionSubmission, type PreparePluginProblemSubmission } from "./plugin-submission-adapters";
@@ -50,9 +51,11 @@ import { useOptionalInteractionLayers } from "./interaction-layers";
 import { isInteractionScopeEligible } from "./plugin-input-focus";
 import { JobsContext } from "@/components/jobs-context";
 import { StatsBar } from "@/components/stats-bar";
-import { useServerEvent, useServerResync } from "@/components/server-events";
+import { useNotifyHub, useServerEvent, useServerResync } from "@/components/server-events";
 import {
 	isProviderKeyRefusal,
+	importedPluginProblem,
+	type ArchivePresentation,
 	firstSourceTextParts,
 	cliContextWindowOf,
 	messageAnchorId,
@@ -276,7 +279,8 @@ export function Chat({
 	initiallyCompacting = false,
 	initialConfigured = false,
 	kind = "teach",
-}: {
+	...archive
+}: ArchivePresentation & {
 	chatId: string;
 	title: string;
 	initialMessages: LhMessage[];
@@ -311,8 +315,12 @@ export function Chat({
 	// (core/view.ts projectView); sends are ONE explicit input event each
 	// ({chatId, input} — the stash indirection died with the SDK), and the
 	// turn stream is the VERBATIM AgentEvent passthrough the server emits.
-	const { canonicalMessages, reconciliation, reconcile, pluginQuestionAvailability, pluginQuestionDraft, pluginProblemAvailability, pluginProblemDraft, dismissPluginQuestion, readRecord, readStats, messages, nativeMessages, hasConfirmedConversation, contextTokens, send, continueIfOwed, steer, steerQueue, submitAnswer, dismissQuestion, dismissProblem, questionDraft, saveQuestionDraft, status, evaluating, error, stop, clearError, resumeStream, setReattachSettled } =
-		useChatSession({ chatId, initialMessages, initialError, initiallyInFlight });
+	const { canonicalMessages, reconciliation, reconcile, pluginQuestionAvailability, pluginQuestionDraft, pluginProblemAvailability, pluginProblemDraft, dismissPluginQuestion, readRecord, readStats, messages, nativeMessages, hasConfirmedConversation, contextTokens, send, continueIfOwed, steer, steerQueue, submitAnswer, dismissQuestion, dismissProblem, questionDraft, saveQuestionDraft, status, evaluating, error, stop, clearError, resumeStream, setReattachSettled,
+		archiveHold, archiveResuming, archiveError, importedMessageIds, resumeArchive, verifiedMount, refreshRecord, refresh, compacting, setCompacting, inputBlocked, openingAllowed } =
+		useChatSession({ chatId, initialMessages, initialError, initiallyInFlight, initiallyCompacting, ...archive });
+	const importedIds = useMemo(() => new Set(importedMessageIds), [importedMessageIds]);
+	const paused = !!archiveHold || archiveResuming;
+	const blocked = paused || refresh !== "ready" || compacting;
 
 	const controller = useOptionalInteractionLayers();
 	const sessionFindScopeRef = useRef<HTMLDivElement | null>(null);
@@ -337,8 +345,9 @@ export function Chat({
 	const submissionLive = useRef({ nativeMessages, surfaceTarget, ready: true });
 	submissionLive.current = { nativeMessages, surfaceTarget, ready: true };
 	const runSubmission = async (target: PluginSubmissionTarget, capture: () => PluginSubmission | Promise<PluginSubmission>, current: () => boolean, deliver: (prepared: PluginSubmission, attempt: SubmissionAttempt) => Promise<boolean>): Promise<boolean> => {
+		if (inputBlocked()) return false;
 		const modelRevision = submissionModel.capture();
-		const attempt = submissionRunner.begin(target, pluginManager?.captureSubmissionInterceptors() ?? [], () => submissionMounted.current && submissionModel.isCurrent(modelRevision) && submissionLive.current.surfaceTarget === target.surfaceTarget && !!findSurfaceBoundary(target.surfaceTarget) && current());
+		const attempt = submissionRunner.begin(target, importedDock ? [] : pluginManager?.captureSubmissionInterceptors() ?? [], () => !inputBlocked() && submissionMounted.current && submissionModel.isCurrent(modelRevision) && submissionLive.current.surfaceTarget === target.surfaceTarget && !!findSurfaceBoundary(target.surfaceTarget) && current());
 		if (!attempt) return false;
 		setPreparationError(undefined);
 		try {
@@ -380,18 +389,21 @@ export function Chat({
 	const [renaming, setRenaming] = useState(false);
 	const [titleDraft, setTitleDraft] = useState("");
 	const titleInputRef = useRef<HTMLInputElement | null>(null);
+	const notifyHub = useNotifyHub();
 
 	const commitRename = useCallback(
 		async (next: string) => {
 			setRenaming(false);
 			const t = next.trim();
 			if (t === "" || t === titleText) return; // empty commit = discard
+			const revision = notifyHub?.revision();
 			try {
 				const res = await fetch(`/api/chats/${chatId}`, {
 					method: "PUT",
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({ title: t }),
 				});
+				if (revision?.aborted) return;
 				if (!res.ok) throw new Error(`rename failed: ${res.status}`);
 				setTitleText(t);
 				window.dispatchEvent(
@@ -401,7 +413,7 @@ export function Chat({
 				console.error("rename failed:", err); // keep the old title
 			}
 		},
-		[chatId, titleText],
+		[chatId, titleText, notifyHub],
 	);
 
 	// Select-all when edit mode opens: the click means "replace", so the
@@ -449,6 +461,7 @@ export function Chat({
 	// and keeps the partial; the server-side partial persists via the
 	// abort's own onFinish. Inert when nothing runs (busyRef gate).
 	const abortInFlightTurn = useCallback(() => {
+		if (inputBlocked()) return;
 		if (localStreamRef.current) stop();
 		void fetch("/api/activity/abort", {
 			method: "POST",
@@ -459,7 +472,7 @@ export function Chat({
 		});
 		// 409 not_running is the benign raced-settle: the stream's finish
 			// already settled the view (or the poll fallback adopts) — nothing owed.
-	}, [chatId, stop]);
+	}, [chatId, stop, inputBlocked]);
 	// ESC-abort guard (owner, 2026-10-02): the abort chain opens a confirm
 	// popup EVERYWHERE (streams and pending questions alike). Both window
 	// listeners fire per Esc, so the state gate here — not stopPropagation
@@ -489,6 +502,7 @@ export function Chat({
 				problem: activeProblemRef.current !== null,
 				busy: busyRef.current,
 			});
+			if (inputBlocked() && (target === "question" || target === "problem" || target === "turn")) return;
 			if (target === "side-thread") closeSideThreadRef.current();
 			else if (target === "question") { pluginAbortTarget.current = pluginQuestion; setAbortAsk("question"); }
 			else if (target === "problem") setAbortAsk("problem");
@@ -499,11 +513,12 @@ export function Chat({
 		};
 		window.addEventListener("lh:kbd-abort-turn", onAbort);
 		return () => window.removeEventListener("lh:kbd-abort-turn", onAbort);
-	}, [controller]);
+	}, [controller, inputBlocked]);
 	const confirmAbort = useCallback(
 		(mode: AbortMode) => {
 			const pluginQuestion = pluginAbortTarget.current;
 			closeAbortAsk();
+			if (inputBlocked()) return;
 			if (mode === "question" && pluginQuestion) {
 				confirmPluginQuestionDismissal(pluginQuestion, pluginDismissal.current);
 				return;
@@ -543,22 +558,8 @@ export function Chat({
 				if (busyRef.current) abortInFlightTurn();
 			}
 		},
-		[abortInFlightTurn, dismissQuestion, dismissProblem, closeAbortAsk],
+		[abortInFlightTurn, dismissQuestion, dismissProblem, closeAbortAsk, inputBlocked],
 	);
-	// Mount continuation: if the stored transcript ends with a fulfilled tool
-	// (a job result landed while no client was open), resume the lesson — the
-	// SDK's sendAutomaticallyWhen only fires inside addToolOutput, so reloads
-	// need this nudge. Once per mount; the turn that follows ends in text (or
-	// a pending question), so no loop. NEVER while a turn is already running
-	// server-side — that would double-run the teacher (the server would 409
-	// it; the poll below resumes instead).
-	const mountContinuation = useRef(false);
-	useEffect(() => {
-		if (mountContinuation.current) return;
-		mountContinuation.current = true;
-		if (!turnInFlight) continueIfOwed(initialMessages);
-		// mount-only by design (turnInFlight read at initial value)
-	}, []);
 
 	const pendingPlugin = pendingPluginQuestionOf(canonicalMessages);
 	const unreadablePlugin = pluginQuestionCallsOf(canonicalMessages).find(call => call.status === "unreadable");
@@ -566,13 +567,15 @@ export function Chat({
 	const [pluginMicAvailable, setPluginMicAvailable] = useState(false);
 	const pluginProblemIdentity = activeProblemOf(canonicalMessages)?.pluginProblem?.problemId;
 	const pluginCanonicalIdentity = pendingPlugin?.questionId ?? (unreadablePlugin ? pluginQuestionOccurrenceKey(unreadablePlugin.occurrence) : pluginProblemIdentity ?? null);
+	// The canonical mount refresh already supplies editor availability.
+	// Reconcile when a held local editor regains authority after release.
+	const wasPaused = useRef(paused);
 	useEffect(() => {
-		// Effect reconnection (including StrictMode replay) must renew the
-		// canonical read; a retained identity ref cannot certify a connection.
-		if (pluginCanonicalIdentity) void reconcile();
-	}, [pluginCanonicalIdentity, reconcile]);
+		if (wasPaused.current && !paused && pluginCanonicalIdentity && !inputBlocked()) void reconcile();
+		wasPaused.current = paused;
+	}, [pluginCanonicalIdentity, paused, inputBlocked, reconcile]);
 	useServerEvent("plugins-changed", () => {
-		if ((pluginOwnsDock || pluginProblemIdentity) && status !== "submitted" && status !== "streaming") void reconcile();
+		if (!inputBlocked() && (pluginOwnsDock || pluginProblemIdentity) && status !== "submitted" && status !== "streaming") void reconcile();
 	});
 	const pending = findPendingToolCall(messages, pendingQuestionOf(nativeMessages));
 	const malformedQuestions = malformedQuestionsOf(nativeMessages);
@@ -587,6 +590,9 @@ export function Chat({
 	// the gate the tools themselves read), not the projected view.
 	const activeProblem = activeProblemOf(nativeMessages);
 	const activeProblemOccurrence = activeProblemOccurrenceOf(nativeMessages);
+	const dockMessageId = pendingPlugin?.occurrence.messageId ?? unreadablePlugin?.occurrence.messageId ?? pending?.messageId;
+	const importedDock = dockMessageId !== undefined ? importedIds.has(dockMessageId)
+		: !!activeProblemOccurrence && importedIds.size > 0 && importedPluginProblem(nativeMessages, activeProblemOccurrence, importedIds);
 	const activeProblemRef = useRef(activeProblem);
 	activeProblemRef.current = activeProblem;
 
@@ -775,7 +781,7 @@ export function Chat({
 	};
 	const pluginProblemTarget = (): Extract<PluginSubmissionTarget, { type: "plugin-problem-submission" }> | undefined => {
 		const original = activeProblem?.pluginProblem, occurrence = activeProblemOccurrence;
-		if (!surfaceTarget || !original || !occurrence) return;
+		if (importedDock || !surfaceTarget || !original || !occurrence) return;
 		return { type: "plugin-problem-submission", sessionId: chatId, sessionKind: "practice", surfaceTarget,
 			channels: ["submission", "thinking"], problem: { problemId: original.problemId, occurrence, pluginId: original.pluginId, typeId: original.typeId, contractVersion: original.contractVersion, label: original.label, statement: original.input.statement } };
 	};
@@ -795,7 +801,7 @@ export function Chat({
 		});
 	};
 	const pluginQuestionTarget = (): Extract<PluginSubmissionTarget, { type: "plugin-question-answer" }> | undefined => {
-		if (!surfaceTarget || !pendingPlugin) return;
+		if (importedDock || !surfaceTarget || !pendingPlugin) return;
 		const original = pendingPlugin;
 		return { type: "plugin-question-answer", sessionId: chatId, sessionKind: kind === "practice" ? "practice" : "teaching", surfaceTarget,
 			channels: ["answer", ...(original.showThinking ? ["thinking" as const] : []), ...(requiresReveal ? ["readingThinking" as const] : [])],
@@ -820,23 +826,25 @@ export function Chat({
 	};
 	const prepareText = (supplied?: string, openingAccepted?: () => void, beforePost?: (captured: string) => boolean) => {
 		const target = textTarget();
-		if (!target || pendingRef.current || pluginOwnsDock || activeProblemRef.current || compacting) return Promise.resolve(false);
+		if (inputBlocked() || !target || pendingRef.current || pluginOwnsDock || activeProblemRef.current) return Promise.resolve(false);
 		if (!busyRef.current && zeroKeys) { setSetupOpen(true); return Promise.resolve(false); }
 		if (!busyRef.current && selectedModelUnavailable(catalog, selectedModel)) { openModelPicker(); return Promise.resolve(false); }
 		let captured = "", capturedRevision = 0;
 		return runSubmission(target, () => { capturedRevision = composerEditRevision.current; return { type: "text", content: { text: captured = supplied ?? textRef.current.trim(), images: [] } }; }, () => submissionLive.current.ready && !pendingQuestionOf(submissionLive.current.nativeMessages) && !pendingPluginQuestionOf(submissionLive.current.nativeMessages) && !activeProblemOf(submissionLive.current.nativeMessages), async (prepared, attempt) => {
 			if (prepared.type !== "text") return false;
 			if (!prepared.content.text.trim() && !prepared.content.images.length) throw new Error("Message text or images are required. Your input has been kept.");
+			if (openingAccepted && supplied !== undefined && !openingAllowed()) { attempt.cancel(); return false; }
 			if (beforePost && !beforePost(captured)) { attempt.cancel(); return false; }
 			draftRef.current = captured;
 			const accepted = () => { if (composerEditRevision.current === capturedRevision && textRef.current.trim() === captured) applyText(""); openingAccepted?.(); attempt.accepted(); };
 			attempt.deliver();
-			if (busyRef.current) return steer(prepared.content.text, prepared.content.images, accepted, attempt.refused);
+			if (busyRef.current && !openingAccepted) return steer(prepared.content.text, prepared.content.images, accepted, attempt.refused);
 			return send({ type: "text", text: prepared.content.text, ...(prepared.content.images.length ? { images: prepared.content.images.map(image => ({ ...image })) } : {}) }, accepted, undefined, attempt.refused);
 		});
 	};
 
 	const deliverOpeningPrompt = (prompt: string, captureNative = false) => {
+		if (inputBlocked()) return;
 		let submitted = prompt;
 		openingDraftRef.current = prompt;
 		// Persist uncertainty BEFORE the POST: another mount must restore,
@@ -864,31 +872,33 @@ export function Chat({
 		});
 	};
 
+	// A cached page is not authority to POST. Wait for the first successful
+	// canonical refresh, including when the opening topic came from storage.
 	const sentInitial = useRef(false);
 	useEffect(() => {
-		if (sentInitial.current || !surfaceTarget) return;
+		if (!verifiedMount || sentInitial.current || !surfaceTarget || refresh !== "ready") return;
 		return scheduleOpeningSubmission(
-			() => !sentInitial.current && submissionMounted.current && submissionLive.current.surfaceTarget === surfaceTarget && !!findSurfaceBoundary(surfaceTarget),
+			() => !sentInitial.current && !inputBlocked() && submissionMounted.current && submissionLive.current.surfaceTarget === surfaceTarget && !!findSurfaceBoundary(surfaceTarget),
 			() => {
 				sentInitial.current = true;
 				const entry = readOpeningPromptEntry(chatId);
 				const prompt = initialPrompt || entry?.text; // Legacy links still work.
-				if (!initialPromptOwed(initialMessages, prompt)) {
-					if (initialMessages.some(m => m.role === "user" || m.role === "assistant")) clearOpeningPrompt(chatId);
+				if (importedMessageIds || archiveHold || !initialPromptOwed(canonicalMessages, prompt)) {
+					if (hasConfirmedConversation) clearOpeningPrompt(chatId);
 					return;
 				}
 				openingDraftRef.current = prompt!;
-				if (entry?.attempted || initiallyInFlight) {
-					applyText(prompt!); // Interrupted start: the learner explicitly resends.
+				if (entry?.attempted || initiallyInFlight || !openingAllowed() || textRef.current) {
+					if (!textRef.current) applyText(prompt!); // Interrupted start: the learner explicitly resends.
 					return;
 				}
 				deliverOpeningPrompt(prompt!);
 			},
 		);
-	}, [chatId, initialPrompt, initialMessages, initiallyInFlight, surfaceTarget, deliverOpeningPrompt, applyText]);
+	}, [chatId, initialPrompt, verifiedMount, refresh, blocked, inputBlocked, importedMessageIds, archiveHold, canonicalMessages, hasConfirmedConversation, initiallyInFlight, openingAllowed, surfaceTarget, deliverOpeningPrompt, applyText]);
 
 	useEffect(() => {
-		if (!hasConfirmedConversation) return;
+		if (!verifiedMount || !hasConfirmedConversation) return;
 		clearOpeningPrompt(chatId);
 		// A later canonical read may confirm a lost acknowledgment. Clear
 		// only the unchanged recovered draft, never the learner's newer work.
@@ -897,7 +907,7 @@ export function Chat({
 		if (draftRef.current === opening) draftRef.current = null;
 		openingDraftRef.current = null;
 		setOpeningError(false);
-	}, [chatId, hasConfirmedConversation, applyText]);
+	}, [chatId, verifiedMount, hasConfirmedConversation, applyText]);
 
 	// THE BYOK REFUSAL (owner, 2026-09-22): a send that lands the server's
 	// 503 models_not_configured envelope renders as the SETUP FLOW, never
@@ -964,7 +974,7 @@ export function Chat({
 		// Ref-first (see textRef): the join is computed from the mirror so a
 		// send resuming after `await finish()` reads the dictated tail.
 		append: (t) => { if (!pluginOwnsDock) applyText(joinDictation(textRef.current, t)); },
-		disabled: pluginOwnsDock && !pluginMicAvailable,
+		disabled: paused || (pluginOwnsDock && !pluginMicAvailable),
 	});
 	const dictation: Dictation = { ...recording,
 		phase: recording.destinationId === "main" ? recording.phase : "idle",
@@ -1012,6 +1022,8 @@ export function Chat({
 		if (activeProblem?.pluginProblem) return pluginProblemDraft(activeProblem.pluginProblem).thinking;
 		return workingRef.current;
 	});
+	const askSide = (text: string, retry?: boolean) => inputBlocked() || !submissionMounted.current || !sideThread.state
+		? Promise.resolve(false) : sideThread.ask(text, retry, sideThread.state.threadId);
 	const sideNavigation = useRef(0);
 	const closeSideThread = useCallback(() => {
 		const id = sideThread.state?.threadId;
@@ -1045,6 +1057,7 @@ export function Chat({
 	const renderSideEntry = (sourceMessageId?: string) => {
 		if (!sourceMessageId) return null;
 		const hasHistory = sideThread.threads.some((thread) => thread.anchor.messageId === sourceMessageId && thread.messages.length > 0);
+		if (paused && !hasHistory) return null;
 		return <div className="mt-1 flex justify-end">
 			<Button type="button" variant="ghost" size="icon-xs" data-testid="side-conversation-button" data-side-segment-id={sourceMessageId}
 				data-has-history={hasHistory} aria-label={hasHistory ? "Open side conversation" : "Ask a side question"}
@@ -1070,7 +1083,7 @@ export function Chat({
 	}, [toggleQuestionThread]);
 	// Advancing the lesson does not close or disable an old conversation.
 	const sideActions = useMemo(() => createSideQuestionActions({ open: openSideThread }), [openSideThread]);
-	const selectionActions = useMemo(() => [citeAction, ...sideActions], [citeAction, sideActions]);
+	const selectionActions = useMemo(() => paused ? [] : [citeAction, ...sideActions], [citeAction, sideActions, paused]);
 	const router = useRouter();
 	const transcriptElementRef = useRef<HTMLElement | null>(null);
 	transcriptElementRef.current = transcriptElement;
@@ -1115,19 +1128,18 @@ export function Chat({
 	// flips it; the send paths, canSend, and the docks gate on it (the
 	// server's registry mutex is the structural gate; this is the
 	// affordance).
-	const [compacting, setCompacting] = useState(initiallyCompacting);
-	submissionLive.current.ready = !compacting && reconciliation === "ready";
+	submissionLive.current.ready = !blocked && reconciliation === "ready";
 	// A failed model response (issue #110): Retry keeps the saved input
 	// and completed work, without another learner message. Offered from
 	// "error" too: a dropped stream leaves the model there, and send()
 	// recovers from it. Later compaction requires new input instead.
-	const retryable = !pluginOwnsDock && (status === "ready" || status === "error") && !busy && !compacting && endsInFailedTurn(nativeMessages);
+	const retryable = !pluginOwnsDock && (status === "ready" || status === "error") && !busy && !blocked && endsInFailedTurn(nativeMessages);
 	const retryFailedTurn = () => retryFailedResponse(send, draftRef);
-	const sendAllowed = !pluginOwnsDock && reconciliation === "ready" && !pending && !activeProblem && !compacting && !submissionRunner.occupied;
+	const sendAllowed = !pluginOwnsDock && reconciliation === "ready" && !pending && !activeProblem && !blocked && !submissionRunner.occupied;
 	const pendingTextTarget = textTarget();
-	const pendingTextInput = !!pendingTextTarget && !!pluginManager?.hasPendingSubmissionInput(pendingTextTarget);
+	const pendingTextInput = !paused && !importedDock && !!pendingTextTarget && !!pluginManager?.hasPendingSubmissionInput(pendingTextTarget);
 	const pendingThinkingTarget = thinkingTarget();
-	const pendingThinkingInput = !!pendingThinkingTarget && !!pluginManager?.hasPendingSubmissionInput(pendingThinkingTarget);
+	const pendingThinkingInput = !paused && !importedDock && !!pendingThinkingTarget && !!pluginManager?.hasPendingSubmissionInput(pendingThinkingTarget);
 
 	/* THE PRACTICE PAUSE (owner round 16): between problems — practice
 	 * kind, nothing active, nothing in flight, and at least one problem
@@ -1138,7 +1150,7 @@ export function Chat({
 		!pending &&
 		!pluginOwnsDock &&
 		!activeProblem &&
-		!compacting &&
+		!blocked &&
 		!busy &&
 		nativeMessages.some(
 			(m) => m.role === "assistant" && m.content.some(
@@ -1146,10 +1158,10 @@ export function Chat({
 				),
 		);
 	const sendNext = useCallback(() => {
-		if (!nextReady || submissionRunner.occupied) return;
+		if (!nextReady || inputBlocked() || submissionRunner.occupied) return;
 		if (pendingTextInput) { void prepareText(); return; }
 		void send({ type: "next" });
-	}, [nextReady, send, submissionRunner, pendingTextInput]);
+	}, [nextReady, inputBlocked, send, submissionRunner, pendingTextInput]);
 
 	/* ENTER FROM ANYWHERE (owner round 16 refinement, 2026-10-06 —
 	 * keyboard-first): the move-on must not require composer focus. The
@@ -1161,9 +1173,24 @@ export function Chat({
 	 * when nothing is active; the two never overlap). */
 	useEnterSubmits(sendNext, sessionFindScopeRef);
 
+	// Refresh without remounting the chat: unsent text and editor drafts
+	// survive. The model fences earlier reads and any in-progress preparation.
+	const refreshSession = useCallback(async () => {
+		const record = await refreshRecord();
+		if (!record || !submissionMounted.current) return;
+		if (record.title !== undefined) setTitleText(record.title);
+		if (record.turns) setTurns(record.turns);
+		setPricing(record.pricing);
+		if (record.turnInFlight && !localStreamRef.current && !turnInFlightRef.current) attachToRunningTurn();
+		else if (!record.turnInFlight) continueIfOwed(record.messages);
+	}, [refreshRecord, attachToRunningTurn, continueIfOwed]);
+	useEffect(() => {
+		if (!initiallyInFlight) void refreshSession();
+	}, [initialMessages, initiallyInFlight, refreshSession]);
+
 	const syncFromServer = useCallback(async () => {
 		const record = await readRecord().catch(() => undefined);
-		if (!record) return;
+		if (!record || !submissionMounted.current) return;
 		if (Array.isArray(record.turns)) setTurns(record.turns);
 		setPricing(record.pricing);
 		// The continuation seam (contracts.ts protocol §4): a job result
@@ -1428,11 +1455,16 @@ export function Chat({
 	// old chatId).
 	const fetchDebounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	const fetchJobsRef = useRef<() => void>(() => {});
+	const jobsRequest = useRef<AbortController | null>(null);
 	const fetchJobs = useCallback(async () => {
+		jobsRequest.current?.abort();
+		const request = new AbortController();
+		jobsRequest.current = request;
 		try {
-			const res = await fetch(`/api/jobs?chatId=${encodeURIComponent(chatId)}`);
+			const res = await fetch(`/api/jobs?chatId=${encodeURIComponent(chatId)}`, { signal: request.signal });
 			if (!res.ok) return;
 			const data = (await res.json()) as { jobs?: JobRecord[]; turnInFlight?: boolean };
+			if (request.signal.aborted) return;
 			const list = data.jobs ?? [];
 			for (const j of list) {
 				const prev = jobStatusRef.current.get(j.id);
@@ -1480,6 +1512,7 @@ export function Chat({
 	useEffect(() => {
 		firstFetchRef.current = jobStatusRef.current.size === 0;
 		void fetchJobs();
+		return () => jobsRequest.current?.abort();
 	}, [fetchJobs]); // identity changes exactly on chatId
 	useServerEvent("jobs-changed", (p) => {
 		if (p.chatId != null && p.chatId !== chatId) return; // ours or unattributed
@@ -1489,8 +1522,11 @@ export function Chat({
 			fetchJobsRef.current();
 		}, 250);
 	});
-	// Reconnect catch-up: events missed while the channel was down.
-	useServerResync(() => fetchJobsRef.current());
+	useServerResync(() => {
+		clearTimeout(fetchDebounceRef.current);
+		fetchJobsRef.current();
+		void refreshSession();
+	});
 	useEffect(
 		() => () => {
 			if (fetchDebounceRef.current) clearTimeout(fetchDebounceRef.current);
@@ -1568,11 +1604,11 @@ export function Chat({
 		// and the write is 409-guarded against exactly that anyway.
 		if (p.chatId !== chatId) return;
 		if (localStreamRef.current || turnInFlightRef.current) return;
-		void syncFromServer();
+		void refreshSession();
 	});
 
 	const onSend = () => {
-		if (!isInteractionScopeEligible(sessionFindScopeRef.current, controller) || submissionRunner.occupied) return;
+		if (inputBlocked() || !isInteractionScopeEligible(sessionFindScopeRef.current, controller) || submissionRunner.occupied) return;
 		if (openingDraftRef.current !== null) { deliverOpeningPrompt(textRef.current.trim(), true); return; }
 		void prepareText();
 	};
@@ -1590,6 +1626,7 @@ export function Chat({
 	const readViewInput = (): PluginSessionViewInput => {
 		const expected = pendingPlugin?.occurrence ?? unreadablePlugin?.occurrence
 			?? (pending ? { messageId: pending.messageId, contentIndex: pending.contentIndex, toolCallId: pending.toolCallId, toolName: pending.tool } : undefined) ?? activeProblemOccurrence;
+		if (paused || (importedDock && (pluginOwnsDock || activeProblem?.pluginProblem))) return { type: "unavailable", ...(expected ? { occurrence: expected } : {}), expanded: false, revealed: false };
 		if (!expected && !unreadablePlugin) return textTarget()!;
 		const current = inputViewReader.current?.();
 		const occurrence = current?.type === "answer" || current?.type === "plugin-question-answer" ? current.question.occurrence
@@ -1753,7 +1790,7 @@ export function Chat({
 					{/* Practice (owner, 2026-10-04): the coverage ring hides —
 				    practice never extracts, so an ever-filling ring with no
 				    run behind it would lie. */}
-					{kind !== "practice" && <CoverageRing chatId={chatId} refreshKey={coverageTick} />}
+					{kind !== "practice" && !paused && <CoverageRing chatId={chatId} refreshKey={coverageTick} />}
 					{/* Practice sessions: no phase arc — a quiet Practice tag
 					    instead of the phase chip. */}
 					{kind === "practice" ? (
@@ -1774,12 +1811,12 @@ export function Chat({
 
 				<SessionFind scopeRef={sessionFindScopeRef} scrollContextRef={scrollContextRef} />
 				<div ref={sessionFindScopeRef} className="relative flex min-h-0 flex-1">
-				<Conversation className="h-full min-w-0 flex-1" initial="instant" contextRef={scrollContextRef}>
+				<Conversation className={cn("h-full min-w-0 flex-1", paused && "flex flex-col")} initial="instant" contextRef={scrollContextRef}>
 					<SessionMessageNavigation />
 					<TranscriptElementReporter onElement={setTranscriptElement} />
 					<ConversationContent className="min-h-full gap-0 p-0">
 						<div data-session-find-root="" className={`${COLUMN} flex flex-1 flex-col gap-4 pt-4`}>
-							{messages.length === 0 && !busy && (
+							{messages.length === 0 && !busy && !paused && (
 								<ConversationEmptyState
 									title="New session"
 									description="The teacher will open by probing what you already know."
@@ -1793,7 +1830,9 @@ export function Chat({
 									// and centered like the teacher's artifacts (contracts.ts "THE ASYNC
 									// PROTOCOL" §4). Key fallback: legacy transcripts (pre id-hygiene)
 									// can still hold empty ids — the index keeps keys unique for them.
-									<SubagentSteerCard key={m.id || `m-${mi}`} message={m} />
+									<ImportedPartContext.Provider key={m.id || `m-${mi}`} value={m.parts.some(part => part.imported === true)}>
+										<SubagentSteerCard message={m} />
+									</ImportedPartContext.Provider>
 								) : m.role === "user" && m.parts.some((p) => p.type === "data-probe-handoff") ? (
 								// The probe→teach handoff wake (custom-message scheme): the
 								// PLANNING DIVIDER IS the seam (owner ruling 2026-09-26 — it
@@ -1803,7 +1842,9 @@ export function Chat({
 								// Wave D grouping merged the whole probe into one giant
 								// assistant group — is gone). Never a user bubble: the wake is
 								// scaffolding; the model-facing instruction lives in the adapter.
-								<PhaseDivider key={m.id || `m-${mi}`} phase="plan" />
+								<ImportedPartContext.Provider key={m.id || `m-${mi}`} value={m.parts.some(part => part.imported === true)}>
+									<PhaseDivider phase="plan" />
+								</ImportedPartContext.Provider>
 							) : m.role === "user" && m.parts.length > 0 && m.parts.every((p) => p.type.startsWith("data-")) ? (
 								// Marker cards (custom messages, 2026-10-04): user-side
 								// scaffolding — the graph-context pick, the practice
@@ -1812,7 +1853,7 @@ export function Chat({
 								// precedent). The user branch below renders text only;
 								// without this hoist a data-only message read as an
 								// EMPTY bubble (owner report, 2026-10-04).
-								<Fragment key={m.id || `m-${mi}`}>
+								<ImportedPartContext.Provider key={m.id || `m-${mi}`} value={m.parts.some(part => part.imported === true)}>
 									{m.parts.map((part, pi) => {
 										switch (part.type) {
 											case "data-graph-context":
@@ -1844,7 +1885,7 @@ export function Chat({
 												return null;
 										}
 									})}
-								</Fragment>
+								</ImportedPartContext.Provider>
 							) : (
 									<Fragment key={m.id || `m-${mi}`}>
 									{/* THE INFERRED TEACH SEAM (owner ruling 2026-09-26, the verdict
@@ -1882,6 +1923,7 @@ export function Chat({
 										    User text renders plain — the model's LaTeX pipeline is not
 										    applied to learner-authored text ($ stays $, no surprises).
 										    Rendered WITHOUT the Message wrapper — that is the bubble. */
+										<ImportedPartContext.Provider value={m.parts.some(part => part.imported === true)}>
 											<div
 										data-testid="user-message"
 										data-older-transcript-row={mi < newestTurnFrom ? "" : undefined}
@@ -1903,10 +1945,13 @@ export function Chat({
 												</div>
 												<SubmittedImages images={m.parts.filter((part) => part.type === "image").map(part => ({ type: "image" as const, data: part.data as string, mimeType: part.mimeType as string }))} />
 											</div>
+										</ImportedPartContext.Provider>
 									) : (
 									<Message from="assistant" className="max-w-full" data-older-transcript-row={mi < newestTurnFrom ? "" : undefined}>
 									<MessageContent className="w-full">
-											{m.parts.map((part, pi) => {
+											{m.parts.map((part, pi) => (
+											<ImportedPartContext.Provider key={pi} value={part.imported === true}>
+											{(() => {
 												if (part.pluginProblem) return <ProblemCard key={pi} part={{ ...part, state: part.state ?? "input-available", toolCallId: part.toolCallId ?? "" }} />;
 												if (part.pluginQuestion) return <PluginQuestionPart key={pi} part={part} chatId={chatId} />;
 												const isLastPart = mi === messages.length - 1 && pi === m.parts.length - 1;
@@ -1975,7 +2020,7 @@ export function Chat({
 													case "tool-explain":
 													case "tool-recall": {
 														const malformed = !busy && malformedQuestions.find(call => call.messageId === part.sourceMessageId && call.contentIndex === part.sourceContentIndex && call.toolCallId === part.toolCallId);
-														if (malformed) return <MalformedQuestion key={pi} disabled={!!pending || compacting}
+														if (malformed) return <MalformedQuestion key={pi} disabled={!!pending || blocked}
 															reason={pending ? "Answer or discard the remaining question first." : undefined}
 															onRetry={() => {
 																draftRef.current = null;
@@ -1997,7 +2042,9 @@ export function Chat({
 														return null;
 													}
 												}
-											})}
+											})()}
+											</ImportedPartContext.Provider>
+											))}
 										</MessageContent>
 										{m.role === "assistant" && renderSideEntry(sideEntries.get(m.id)?.get(m.parts.length))}
 									</Message>
@@ -2028,7 +2075,7 @@ export function Chat({
 						    the summarizer holds the model gate. Mutually exclusive with
 						    the THINKING placeholder by construction (the gate sits
 						    BEFORE beginTurn; the settle kick runs after endTurn). */}
-							{compacting && (
+							{compacting && !paused && (
 								<span className="flex items-center gap-2 font-ui text-xs font-medium uppercase tracking-wide text-muted-foreground">
 									<BrailleSpinner label="Compacting context" />
 									<Shimmer duration={1}>COMPACTING CONTEXT…</Shimmer>
@@ -2055,7 +2102,7 @@ export function Chat({
 						    the overlay — the flow-space replacement for the old
 						    sticky dock. Zero only pre-measurement (the first layout
 						    effect reports before paint). */}
-						<div aria-hidden data-testid="dock-spacer" style={{ height: dockReserve }} />
+						<div aria-hidden data-testid="dock-spacer" style={{ height: paused ? 0 : dockReserve }} />
 				</ConversationContent>
 				{/* The dock: an overlay sibling of the scroller (the
 				    use-stick-to-bottom pattern). The scroll-down button lives
@@ -2063,23 +2110,40 @@ export function Chat({
 				    anchored to the dock block's top edge, so it rides every
 				    height morph (typing, a question growing the band, the
 				    fold) and NEVER overlaps the composer. */}
+				{paused ? (
+					<section aria-label="Imported session" data-testid="archive-hold" className={`${DOCK} max-h-[45%] shrink-0 overflow-auto py-4 font-ui text-sm`}>
+						<div className="space-y-2 rounded-2xl border bg-card p-4 shadow-lg">
+							{archiveHold && <>
+								<p className="font-medium">Imported session paused</p>
+								<p className="text-muted-foreground">Pending results: {archiveHold.pendingJobs} · Lesson handoffs: {Number(archiveHold.handoff)} · Teacher replies: {Number(archiveHold.continuation)}</p>
+								<p>Resuming may start model inference and incur charges.</p>
+								<Button type="button" data-testid="archive-resume" disabled={archiveResuming || refresh !== "ready" || compacting || localStream} onClick={() => void resumeArchive(archiveHold.id)}>Resume imported session</Button>
+							</>}
+							{archiveResuming && <p role="status">Resuming session…</p>}
+							{archiveError && <p role="alert">{archiveError}</p>}
+							{refresh === "failed" && <Button type="button" variant="outline" onClick={() => void refreshSession()}>Retry syncing</Button>}
+						</div>
+					</section>
+				) : <ImportedPartContext.Provider value={importedDock}>
 				<DockOverlay
 					viewReader={inputViewReader}
 					viewTargets={surfaceTarget ? { text: textTarget()!, answer: builtinTarget, thinking: thinkingTarget(), pluginQuestion: pluginQuestionTarget(), pluginProblem: pluginProblemTarget() } : undefined}
 					pending={pending}
 					onPrepareBuiltin={prepareBuiltin}
-					onBuiltinPendingInput={question => { const target = builtinTarget(question); return !!target && !!pluginManager?.hasPendingSubmissionInput(target); }}
+					onBuiltinPendingInput={question => { const target = builtinTarget(question); return !importedDock && !!target && !!pluginManager?.hasPendingSubmissionInput(target); }}
 					onPrepareThinking={prepareThinking}
 					pendingThinkingInput={pendingThinkingInput}
 					onPreparePluginQuestion={preparePluginQuestion}
 					preparing={submissionRunner.occupied}
 					preparationStatus={<>
+						{refresh === "failed" && <div role="alert" className="px-4 py-2 text-sm">Could not refresh the session. <Button type="button" variant="ghost" onClick={() => void refreshSession()}>Retry syncing</Button></div>}
+						{archiveError && <p role="alert" className="px-4 py-2 text-sm">{archiveError}</p>}
 						{preparationError && <p role="alert" className="px-4 py-2 text-sm text-destructive">{preparationError}</p>}
 					</>}
 					pluginQuestion={pendingPlugin}
 					pluginDraft={pendingPlugin ? pluginQuestionDraft(pendingPlugin) : undefined}
-					pluginAvailable={!!pendingPlugin && pluginQuestionAvailability?.questionId === pendingPlugin.questionId && pluginQuestionAvailability.status === "available"}
-					pluginReady={!busy && !compacting && reconciliation === "ready"}
+					pluginAvailable={!importedDock && !!pendingPlugin && pluginQuestionAvailability?.questionId === pendingPlugin.questionId && pluginQuestionAvailability.status === "available"}
+					pluginReady={!busy && !blocked && reconciliation === "ready"}
 					onPluginMicAvailable={setPluginMicAvailable}
 					onPluginSend={send}
 					onPluginDismiss={() => pendingPlugin ? dismissPluginQuestion(pendingPlugin.occurrence, pendingPlugin.questionId) : unreadablePlugin ? dismissPluginQuestion(unreadablePlugin.occurrence, unreadablePlugin.annotation.status === "unreadable" ? unreadablePlugin.annotation.identity?.questionId : undefined) : Promise.resolve()}
@@ -2093,11 +2157,11 @@ export function Chat({
 					practice={activeProblem}
 					pluginPractice={activeProblem?.pluginProblem && activeProblemOccurrence ? {
 						snapshot: activeProblem.pluginProblem, occurrence: activeProblemOccurrence, chatId, draft: pluginProblemDraft(activeProblem.pluginProblem),
-						available: pluginProblemAvailability?.problemId === activeProblem.pluginProblem.problemId && pluginProblemAvailability.status === "available",
-						ready: !busy && !compacting && reconciliation === "ready", reconciliation: activeProblemOf(canonicalMessages)?.pluginProblem?.problemId === activeProblem.pluginProblem.problemId ? reconciliation : "syncing",
-						prepareSubmission: preparePluginProblem, send, preparing: submissionRunner.occupied, compactionRunning: compacting, onEscape: dictation.cancel,
+						available: !importedDock && pluginProblemAvailability?.problemId === activeProblem.pluginProblem.problemId && pluginProblemAvailability.status === "available",
+						ready: !busy && !blocked && reconciliation === "ready", reconciliation: activeProblemOf(canonicalMessages)?.pluginProblem?.problemId === activeProblem.pluginProblem.problemId ? reconciliation : "syncing",
+						prepareSubmission: preparePluginProblem, send, preparing: submissionRunner.occupied, compactionRunning: blocked, onEscape: dictation.cancel,
 					} : undefined}
-					compactionRunning={compacting}
+					compactionRunning={blocked}
 					onSubmitThinking={submitThinking}
 					chatId={chatId}
 					onModelChange={recordSelectedModel}
@@ -2179,6 +2243,7 @@ export function Chat({
 						send();
 					}}
 				/>
+				</ImportedPartContext.Provider>}
 				</Conversation>
 				{sideThread.state?.mode === "panel" && (
 					<SideThreadPanel>
@@ -2190,7 +2255,9 @@ export function Chat({
 							readDraft={sideThread.draftFor.bind(null, sideThread.state.threadId)}
 							dictation={sideDictationFor(sideThread.state.threadId)}
 							onDraftChange={sideThread.saveDraft.bind(null, sideThread.state.threadId)}
-							onAsk={(text, retry) => sideThread.ask(text, retry, sideThread.state!.threadId)}
+							importedMessageIds={importedIds}
+							readOnly={blocked}
+							onAsk={askSide}
 							onStop={sideThread.stop}
 							onExpand={sideThread.expand}
 							onFloat={sideThread.float}
@@ -2209,7 +2276,9 @@ export function Chat({
 						dictation={sideDictationFor(sideThread.state.threadId)}
 						onDraftChange={sideThread.saveDraft.bind(null, sideThread.state.threadId)}
 						composer={() => composerInputRef.current}
-						onAsk={(text, retry) => sideThread.ask(text, retry, sideThread.state!.threadId)}
+						importedMessageIds={importedIds}
+						readOnly={blocked}
+						onAsk={askSide}
 						onStop={sideThread.stop}
 						onExpand={sideThread.expand}
 						onFloat={sideThread.float}

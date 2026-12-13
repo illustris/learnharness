@@ -53,6 +53,7 @@ import { CacheRetentionMenu, cacheRetentionLabel } from "./cache-retention-menu.
 import { MenuShell } from "@/components/menu-shell";
 import { useInteractionLayers } from "@/components/interaction-layers";
 import { useSettingsSaved } from "@/components/settings-signal";
+import { useNotifyHub } from "@/components/server-events";
 import { defaultOrderLevel, populateLevel } from "@/components/thinking-default";
 import { RefreshCw } from "lucide-react";
 import { refreshRemoteModelCatalog, useModelCatalog } from "@/components/model-catalog";
@@ -417,6 +418,7 @@ export function AgentSection({
 	const latestAgent = useRef(agent);
 	latestAgent.current = agent;
 	const [openSegment, setOpenSegment] = useState<{ info: SegmentInfo; mode: "view" | "edit"; row: HTMLElement } | null>(null);
+	const hub = useNotifyHub();
 	const [switchPending, setSwitchPending] = useState(false);
 	const switchingPrompt = useRef(false);
 	const [switchError, setSwitchError] = useState<string | null>(null);
@@ -427,12 +429,6 @@ export function AgentSection({
 	const [workerConcurrencyError, setWorkerConcurrencyError] = useState<string | null>(null);
 	const menuAnchorRef = useRef<HTMLSpanElement>(null);
 	const interactions = useInteractionLayers();
-
-	const refreshSearch = () =>
-		fetch("/api/search")
-			.then((r) => r.json())
-			.then((body: { available: boolean; engine: string | null; reason: string }) => setSearch(body))
-			.catch(() => setSearch(null));
 
 	/** Re-read the prompt-segment view — the signal seam for the
 	 *  2026-09-26 state-echo fix: the view's `enabled` flags DERIVE from
@@ -452,6 +448,11 @@ export function AgentSection({
 			const body: PromptView = await res.json();
 			if (request.signal.aborted) return;
 			setPrompts(body);
+			setOpenSegment(open => {
+				if (!open) return null;
+				const info = Object.values(body).flat().find(segment => segment.path === open.info.path);
+				return info ? { ...open, info } : open;
+			});
 			setPromptListStatus("ready");
 		} catch {
 			if (!request.signal.aborted && !background) setPromptListStatus("failed");
@@ -488,7 +489,12 @@ export function AgentSection({
 	// keying on the pin avoids the race where the fetch beat the PUT and
 	// the hint contradicted the trigger it sits under.
 	useEffect(() => {
-		refreshSearch();
+		const request = new AbortController();
+		void fetch("/api/search", { cache: "no-store", signal: request.signal })
+			.then(r => r.json())
+			.then(body => { if (!request.signal.aborted) setSearch(body); })
+			.catch(() => { if (!request.signal.aborted) setSearch(null); });
+		return () => request.abort();
 	}, [agent?.search?.engine]);
 
 	// The dropdown contract (the chat model selector's, mirrored): any
@@ -537,6 +543,7 @@ export function AgentSection({
 	}
 
 	async function saveSegment(path: string, text: string, writeText: boolean): Promise<PromptSaveOutcome> {
+		const revision = hub?.revision();
 		try {
 			if (writeText) {
 				const res = await fetch(`/api/settings/prompts/${path}`, {
@@ -544,7 +551,7 @@ export function AgentSection({
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify({ text }),
 				});
-				if (!res.ok) return "save-failed";
+				if (!res.ok || revision?.aborted) return "save-failed";
 			}
 		} catch {
 			return "save-failed";
@@ -555,6 +562,7 @@ export function AgentSection({
 			// A mirrored ON is not proof: the route can clear it (e.g. on
 			// deletion). Require the switch in the actual write acknowledgement.
 			const saved = await onSectionChange(composePromptSwitch(latestAgent.current, path, true), stored => stored.prompts?.[path] === true);
+			if (revision?.aborted) return "save-failed";
 			return saved ? "saved" : "activation-failed";
 		} catch {
 			return "activation-failed";

@@ -43,8 +43,10 @@ import {
 	type RenderedMode,
 	type Theme,
 	type ThemeColors,
+	type UserSettings,
 } from "@/src/core";
 import { applyExpandByDefault } from "@/components/disclosure-store";
+import { useServerResync } from "@/components/server-events";
 
 /** The resolved, fully-concrete appearance view (delta + factory merged). */
 export function resolveAppearance(delta: AppearanceSettings | undefined) {
@@ -239,25 +241,45 @@ export function AppearanceProvider({
 		window.lh?.setAppearance?.({ mode, background });
 	}, [mode, background]);
 
+	const themesRequest = useRef<AbortController | null>(null);
+	const appearanceRequest = useRef<AbortController | null>(null);
 	const refreshThemes = useCallback(async () => {
+		themesRequest.current?.abort();
+		const request = new AbortController();
+		themesRequest.current = request;
 		try {
-			const res = await fetch("/api/themes");
+			const res = await fetch("/api/themes", { signal: request.signal, cache: "no-store" });
 			if (!res.ok) return;
 			const body = (await res.json()) as { themes?: Theme[] };
-			if (Array.isArray(body.themes)) setThemes(body.themes);
+			if (!request.signal.aborted && Array.isArray(body.themes)) setThemes(body.themes);
 		} catch {
 			/* the presets stay — not worth a crash */
 		}
 	}, []);
 
-	// One catalog read per app load (the imported customs).
+	useServerResync(({ sections }) => {
+		if (!sections.includes("appearance")) return;
+		void refreshThemes();
+		appearanceRequest.current?.abort();
+		const request = new AbortController();
+		appearanceRequest.current = request;
+		void fetch("/api/settings", { signal: request.signal, cache: "no-store" })
+			.then(res => res.ok ? res.json() as Promise<{ settings: UserSettings | null }> : null)
+			.then(body => {
+				if (!request.signal.aborted && body && "settings" in body) setDelta(body.settings?.appearance);
+			})
+			.catch(() => { /* keep the live appearance until the next refresh */ });
+	});
 	useEffect(() => {
 		void refreshThemes();
+		return () => {
+			themesRequest.current?.abort();
+			appearanceRequest.current?.abort();
+		};
 	}, [refreshThemes]);
 
 	const onAppearanceChange = useCallback((next: AppearanceSettings | undefined) => {
-		// There is no startup settings GET to race this save: the layout
-		// seeds the record synchronously into the provider's initial state.
+		appearanceRequest.current?.abort();
 		setDelta(next);
 	}, []);
 

@@ -4,6 +4,7 @@
  * is append-only; a live helper never delays the teacher. */
 import { emit } from "../core/event-bus.ts";
 import { scopedId } from "../core/user-context.ts";
+import { withWorkspaceUse } from "../core/workspace-use.ts";
 import type { ChatRecord, SideChatMessage, SideChatThread } from "../core/contracts.ts";
 import type { ChatStore } from "../core/ports.ts";
 import { failedOutputCallIds, newMessageId, userFacingTextOf } from "../core/native-messages.ts";
@@ -23,6 +24,7 @@ import { effectiveSettings, inferenceSettings, stores } from "./stores.ts";
 import { providerKeyPresent } from "./keys.ts";
 import { refreshConnectionCatalog, refreshOperatorCatalog } from "./model-catalog.ts";
 import { awaitCompaction } from "./compaction.ts";
+import { archiveHeldResponse } from "./learning-archives/holds.ts";
 
 export type SideStreamEvent =
 	| { type: "thread"; thread: SideChatThread }
@@ -61,6 +63,15 @@ export interface SideChatService {
 const runKey = (chatId: string, threadId: string) => `${chatId}\u0000${threadId}`;
 const encoder = new TextEncoder();
 
+/** Side snapshots refresh independently and can arrive before the main GET.
+ * Stamp only the browser copy; model snapshots and durable history stay native. */
+function sidePresentation(record: ChatRecord) {
+	const ids = record.archive && new Set(record.archive.importedMessageIds);
+	return (thread: SideChatThread): SideChatThread => !ids ? thread : {
+		...thread, messages: thread.messages.map(message => ids.has(message.id) ? { ...message, imported: true } : message),
+	};
+}
+
 export function createSideChatService(deps: SideChatDeps): SideChatService {
 	const runs = new Map<string, SideRun>();
 	const announce = (chatId: string) => emit("side-chats-changed", { chatId });
@@ -74,10 +85,12 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 			const run = runs.get(runKey(scoped, thread.id));
 			if (run) answering[thread.id] = run.text;
 		}
-		return { threads: record.sideChats ?? [], answering };
+		const threads = record.sideChats ?? [];
+		return { threads: record.archive ? threads.map(sidePresentation(record)) : threads, answering };
 	}
 
-	function responseFor(chatId: string, thread: SideChatThread, run?: SideRun): Response {
+	function responseFor(record: ChatRecord, thread: SideChatThread, run?: SideRun): Response {
+		const present = sidePresentation(record);
 		let detach = () => {};
 		const body = new ReadableStream<Uint8Array>({
 			start(stream) {
@@ -91,21 +104,15 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 					try { stream.close(); } catch { /* detached view */ }
 				};
 				const listener = (event: SideStreamEvent) => {
-					write(event);
+					write(event.type === "done" ? { ...event, thread: present(event.thread) } : event);
 					if (event.type === "done" || event.type === "error") { run?.listeners.delete(listener); close(); }
 				};
-				write({ type: "thread", thread });
-				if (!run) { write({ type: "done", thread }); close(); return; }
+				const snapshot = present(thread);
+				write({ type: "thread", thread: snapshot });
+				if (!run) { write({ type: "done", thread: snapshot }); close(); return; }
 				write({ type: "text", text: run.text });
 				run.listeners.add(listener);
 				detach = () => { closed = true; run.listeners.delete(listener); };
-				void run.settled.then(() => {
-					if (closed) return;
-					const latest = deps.chatStore.getChat(chatId)?.sideChats?.find((entry) => entry.id === thread.id);
-					write(latest ? { type: "done", thread: latest } : { type: "error", error: "The session is gone." });
-					run.listeners.delete(listener);
-					close();
-				});
 			},
 			cancel() { detach(); }, // closing/reloading a view does not kill the call
 		});
@@ -117,19 +124,25 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 		const record = deps.chatStore.getChat(chatId);
 		if (!record) return Response.json({ error: "Unknown chat" }, { status: 404 });
 		const thread = record.sideChats?.find((entry) => entry.id === threadId);
-		return thread ? responseFor(chatId, thread, runs.get(runKey(scoped, threadId))) : Response.json({ error: "Unknown side conversation" }, { status: 404 });
+		return thread ? responseFor(record, thread, runs.get(runKey(scoped, threadId))) : Response.json({ error: "Unknown side conversation" }, { status: 404 });
 	}
 
-	async function ask(chatId: string, input: SideAskInput): Promise<Response> {
+	function ask(chatId: string, input: SideAskInput): Promise<Response> {
+		return withWorkspaceUse(() => startAsk(chatId, input));
+	}
+
+	async function startAsk(chatId: string, input: SideAskInput): Promise<Response> {
 		const scoped = scopedId(chatId);
 		await deps.beforeAsk?.(chatId);
 		const initial = deps.chatStore.getChat(chatId);
 		if (!initial) return Response.json({ error: "Unknown chat" }, { status: 404 });
+		if (initial.archive?.holdId) return archiveHeldResponse();
 		const engine = await deps.engineFor(initial);
 		if (engine instanceof Response) return engine;
 		// No awaits between reading, deduplicating, saving and registration.
 		const record = deps.chatStore.getChat(chatId);
 		if (!record) return Response.json({ error: "Unknown chat" }, { status: 404 });
+		if (record.archive?.holdId) return archiveHeldResponse();
 		const threads = record.sideChats ?? [];
 		let target = input.threadId ? threads.find((thread) => thread.id === input.threadId) : undefined;
 		if (input.threadId && !target) return Response.json({ error: "Unknown side conversation" }, { status: 404 });
@@ -157,7 +170,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 		const key = runKey(scoped, target.id);
 		const active = runs.get(key);
 		if (input.requestId && (active?.operationId === input.requestId || target.messages.some((message) => message.id === input.requestId || message.requestId === input.requestId))) {
-			return responseFor(chatId, target, active);
+			return responseFor(record, target, active);
 		}
 		if (active) return Response.json({ error: "This side conversation is still being answered" }, { status: 409 });
 
@@ -196,8 +209,9 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 		const broadcast = (event: SideStreamEvent) => {
 			for (const listener of [...run.listeners]) { try { listener(event); } catch { /* detached view */ } }
 		};
-		announce(chatId);
-		run.settled = (async () => {
+		// This second use starts synchronously under ask's admission and outlives
+		// the response. Finish all store access here, never in a view callback.
+		run.settled = withWorkspaceUse(async () => {
 			let settledThread: SideChatThread | undefined;
 			try {
 				const result = await streamSideAnswer({ engine, instructions, turns, signal: run.controller.signal, chatId, runId: run.answerId,
@@ -214,6 +228,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 					settledThread = { ...entry, messages: [...entry.messages, answer] };
 					return settledThread;
 				}));
+				if (!settledThread) broadcast({ type: "error", error: "The session is gone." });
 				if (result.usage && usageWasAdmitted(result.usage) && engine.sideUsageAdmitted?.() !== false) {
 					try {
 						deps.chatStore.appendTurnUsage(chatId, { id: run.answerId, messageId: answer.id, at, model: run.model, steps: [{
@@ -233,8 +248,9 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 				if (settledThread) broadcast({ type: "done", thread: settledThread });
 				run.listeners.clear();
 			}
-		})();
-		return responseFor(chatId, thread, run);
+		});
+		announce(chatId);
+		return responseFor(record, thread, run);
 	}
 
 	function snapshot(chatId: string): SideChatThread[] {
@@ -255,7 +271,9 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 		}));
 		if (!stored) return "unknown-chat" as const;
 		if (!found) return "unknown-thread" as const;
-		announce(chatId); return found;
+		const record = deps.chatStore.getChat(chatId);
+		announce(chatId);
+		return record?.archive ? sidePresentation(record)(found) : found;
 	}
 	function stop(chatId: string, threadId: string): boolean {
 		const scoped = scopedId(chatId);

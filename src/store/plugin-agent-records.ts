@@ -1,3 +1,4 @@
+import { assertWorkspaceWrite } from "../core/workspace-use.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -64,6 +65,7 @@ export function createPluginAgentRecordStore(directory: string): PluginAgentReco
 			let fd: number | undefined;
 			try {
 				fd = fs.openSync(temporary, "wx", 0o600);
+				assertWorkspaceWrite();
 				fs.writeFileSync(fd, body, "utf8");
 				fs.fsyncSync(fd);
 				fs.closeSync(fd); fd = undefined;

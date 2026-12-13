@@ -501,6 +501,13 @@ export function modelSolutionForConclude(
 	return typeof input?.modelSolution === "string" ? input.modelSolution : undefined;
 }
 
+interface ConcludedProblemInput {
+	statement?: unknown;
+	mode?: unknown;
+	target?: unknown;
+	modelSolution?: unknown;
+}
+
 /** The full pose-side fold (owner round 17, 2026-10-06 — observability):
  * EVERYTHING the agent filled into the problem call — mode, target ids,
  * statement, the committed solution — joined onto the conclude part so
@@ -510,7 +517,15 @@ export function modelSolutionForConclude(
 export function problemInputForConclude(
 	messages: readonly LhMessage[],
 	concludeCallId: string,
-): { statement?: unknown; mode?: unknown; target?: unknown; modelSolution?: unknown } | undefined {
+): ConcludedProblemInput | undefined {
+	return problemPoseForConclude(messages, concludeCallId)?.input;
+}
+
+/** Keep the physical pose identity when projecting a reveal across an import boundary. */
+export function problemPoseForConclude(
+	messages: readonly LhMessage[],
+	concludeCallId: string,
+): { occurrence: PluginSubmissionOccurrence; input?: ConcludedProblemInput } | undefined {
 	let mi = messages.findIndex(
 		(m) =>
 			(m as { role?: string }).role === "assistant" &&
@@ -531,11 +546,10 @@ export function problemInputForConclude(
 		for (let bi = lastIndex; bi >= 0; bi--) {
 			const block = assistant.content[bi]!;
 			if (block.type !== "toolCall" || !clean.has(block.id)) continue;
-			const problem = practiceProblemForCall(messages, { messageId: m.id, contentIndex: bi, toolCallId: block.id, toolName: block.name });
+			const occurrence = { messageId: m.id, contentIndex: bi, toolCallId: block.id, toolName: block.name };
+			const problem = practiceProblemForCall(messages, occurrence);
 			if (!problem) continue;
-			return (problem.input ?? undefined) as
-				| { statement?: unknown; mode?: unknown; target?: unknown; modelSolution?: unknown }
-				| undefined;
+			return { occurrence, input: (problem.input ?? undefined) as ConcludedProblemInput | undefined };
 		}
 	}
 	return undefined;

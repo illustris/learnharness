@@ -30,7 +30,11 @@ export function createPluginLearningData(deps: PluginLearningDeps): PluginLearni
 		listSessions: () => deps.chatStore.listChats().map((s) => ({ ...s, busy: deps.isBusy(s.id), compacting: deps.isCompacting(s.id) })),
 		getSession: (id) => {
 			if (typeof id !== "string" || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("Invalid learning session id");
-			return deps.chatStore.getChat(id);
+			const record = deps.chatStore.getChat(id);
+			if (!record?.archive) return record;
+			// Local provenance contains quarantined schemas, not learning data.
+			const { archive: _archive, ...session } = record;
+			return session;
 		},
 		graph: () => graphSnapshot({ chatStore: deps.chatStore, graphStore: deps.graphStore }),
 		readGraphFile: (name) => {

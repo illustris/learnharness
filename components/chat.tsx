@@ -280,6 +280,7 @@ export function PendingTurnIndicator({ evaluating }: { evaluating: boolean }) {
  */
 export function Chat({
 	chatId,
+	createdAt,
 	title,
 	initialMessages,
 	initialError,
@@ -291,6 +292,7 @@ export function Chat({
 	...archive
 }: ArchivePresentation & {
 	chatId: string;
+	createdAt?: string;
 	title: string;
 	initialMessages: LhMessage[];
 	/** Memory-only settlement notice supplied on reopening. */
@@ -331,7 +333,7 @@ export function Chat({
 		send, continueIfOwed, steer, steerQueue, submitAnswer, dismissQuestion, dismissProblem, questionDraft, questionImageDraft, saveQuestionDraft,
 		status, evaluating, error, stop, clearError, resumeStream, setReattachSettled,
 		archiveHold, archiveResuming, archiveError, importedMessageIds, resumeArchive, verifiedMount, refreshRecord, refresh, compacting, setCompacting, inputBlocked, openingAllowed,
-	} = useChatSession({ chatId, initialMessages, initialError, initiallyInFlight, initiallyCompacting, selectedModel, ...archive });
+	} = useChatSession({ chatId, createdAt, initialMessages, initialError, initiallyInFlight, initiallyCompacting, selectedModel, ...archive });
 	const importedIds = useMemo(() => new Set(importedMessageIds), [importedMessageIds]);
 	const paused = !!archiveHold || archiveResuming;
 	const blocked = paused || refresh !== "ready" || compacting;

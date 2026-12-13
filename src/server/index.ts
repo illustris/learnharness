@@ -84,6 +84,7 @@ export { hostedMode } from "./hosted-config.ts";
 // guard for the routes, and the operator-key presence helpers.
 export { loadOperatorModels, modelSelectionManaged, modelSelectionRefusal, operatorEndpoint, operatorKeyPresent, MODEL_SELECTION_MANAGED } from "./operator-models.ts";
 export { hostedAuthLogin, hostedAuthCallback, hostedAuthLogout } from "./hosted-auth.ts";
+export { currentWorkspaceBinding } from "./hosted-sessions.ts";
 export { currentUser, requestUser, runAs, sessionResponse, withUser, withUserPage, NOT_SIGNED_IN, type RequestUser } from "./request-user.ts";
 export { archivePresentation, archiveHeldResponse, releaseArchiveHold } from "./learning-archives/holds.ts";
 export { resumeRequest } from './learning-archives/http.ts';

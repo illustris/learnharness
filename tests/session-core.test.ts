@@ -931,6 +931,50 @@ describe("answer submission recovery", () => {
 	} as LhMessage;
 	const answer = buildAnswer({ id: "q1", kind: "quiz", question: "Q?", mode: "single-select", options: [], createdAt: "fixture" }, { dontKnow: true, thinking: "keep my reasoning" });
 
+	for (const saved of [false, true]) {
+		it(`sign-in recovery reconciles a ${saved ? "saved" : "refused"} answer without replay`, async () => {
+			let posts = 0;
+			const record = { id: "chat_x", createdAt: "original", turnInFlight: false, messages: [question] };
+			const signal = new AbortController().signal;
+			const m = model({ initialMessages: [question], createdAt: record.createdAt, fetch: async url => {
+				if (url !== "/api/chat") return Response.json(record);
+				posts++;
+				return Response.json({ error: "Not signed in" }, { status: 401 });
+			} });
+			m.saveQuestionDraft("q1", { readingThinking: "my draft" });
+			await m.submitAnswer("quiz", "q1", answer, "q1");
+			assert.match(m.getState().error!.message, /Sign in again/);
+			m.requireSignIn();
+			await m.submitAnswer("quiz", "q1", answer, "q1");
+			record.createdAt = "another chat";
+			assert.equal(await m.recoverSignIn(signal), false);
+			record.createdAt = "original";
+			record.messages = [{ ...question, id: "reused" }];
+			assert.equal(await m.recoverSignIn(signal), false);
+			assert.equal(m.inputBlocked(), true);
+			assert.equal(m.questionDraft("q1")?.readingThinking, "my draft");
+			record.messages = saved ? [question, newAnswerResult("q1", "quiz", answer)] : [question];
+			assert.equal(await m.recoverSignIn(signal), true);
+			assert.equal(m.getState().error, null);
+			await m.continueIfOwed(m.getState().canonicalMessages);
+			assert.equal(posts, 1);
+			assert.equal(m.questionDraft("q1")?.readingThinking, saved ? undefined : "my draft");
+			await m.submitAnswer("quiz", "q1", answer, "q1");
+			assert.equal(posts, saved ? 1 : 2);
+		});
+	}
+
+	it("a signed-out busy poll ends the identity retry without another POST", async () => {
+		let posts = 0;
+		const m = model({ initialMessages: [question], pollMs: 1, fetch: async url => {
+			if (url === "/api/chat") { posts++; return new Response(null, { status: 409 }); }
+			return Response.json({ error: "Not signed in" }, { status: 401 });
+		} });
+		await m.submitAnswer("quiz", "q1", answer);
+		assert.equal(posts, 1);
+		assert.match(m.getState().error!.message, /Sign in again/);
+	});
+
 	it("restores the question after a failed POST and checks the record before another POST", async () => {
 		const calls: string[] = [];
 		let posts = 0;

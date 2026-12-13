@@ -10,7 +10,8 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { NextRequest, type NextResponse } from "next/server";
 import { proxy, config } from "../proxy.ts";
-import { OidcUnavailableError, setSessionVerifierForTests } from "../src/server/oidc.ts";
+import { OidcUnavailableError } from "../src/server/oidc.ts";
+import { setSessionVerifierForTests } from "../src/server/hosted-sessions.ts";
 import { NOT_SIGNED_IN } from "../src/server/request-user.ts";
 
 const issuer = "http://localhost:8080/realms/lh";

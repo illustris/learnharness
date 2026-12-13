@@ -1,12 +1,13 @@
 /**
  * Session-expiry handling (multi-user wave): the ONE fetch interceptor and
- * the EventSource probe that send a signed-out browser to the login route.
+ * the event stream probe pause the lesson on confirmed sign-out.
  * These are plain functions (the server-events test idiom: the wiring is
  * driven directly, no React).
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createNotifyHub, installSessionGuard, isSignedOutResponse, probeSession, SESSION_EXPIRED_EVENT, sessionExpiredLocation, wireSource, type NotifySource } from "../components/server-events.tsx";
+import { checkWorkspace } from "../components/session-auth.ts";
 
 const signedOut = () => Response.json({ error: "Not signed in" }, { status: 401 });
 
@@ -68,12 +69,42 @@ describe("the fetch interceptor", () => {
 		const handle = installSessionGuard(window);
 		await window.fetch("/api/a"); await window.fetch("/api/b"); await window.fetch("/api/c");
 		await handle.inspected;
-		assert.equal(expired, 1, "one navigation, not three");
-		assert.equal(handle.guard.redirecting, true);
+		assert.equal(expired, 1, "one recovery prompt, not three");
 		next = () => new Response("ok");
 		await window.fetch("/api/d"); await handle.inspected;
 		assert.equal(expired, 1, "already announced");
 		handle.uninstall();
+	});
+
+	it("keeps the workspace on local requests without modifying uploads or sending it to other origins", async () => {
+		const window = Object.assign(fakeWindow(), { location: { origin: "https://learn.example" } });
+		const calls: RequestInit[] = [];
+		const guard = installSessionGuard(window, async (_input, init) => { calls.push(init ?? {}); return new Response(); }, "original");
+		const data = new FormData(); data.append("answer", "my answer");
+		await window.fetch("/api/chat", { method: "POST", body: data });
+		await window.fetch(new Request("https://learn.example/api/chats", { headers: { accept: "application/json" } }));
+		await window.fetch("https://elsewhere.example/api/chat");
+		assert.equal(calls[0]?.body, data);
+		assert.equal(new Headers(calls[0]?.headers).get("x-lh-workspace"), "original");
+		assert.equal(new Headers(calls[1]?.headers).get("accept"), "application/json");
+		assert.equal(new Headers(calls[1]?.headers).get("x-lh-workspace"), "original");
+		assert.equal(calls[2]?.headers, undefined);
+		guard.uninstall();
+	});
+
+	it("a late 401 from the old session cannot interrupt a recovered lesson; a new expiry still can", async () => {
+		const window = fakeWindow();
+		const late = Promise.withResolvers<Response>();
+		let pauses = 0;
+		window.addEventListener(SESSION_EXPIRED_EVENT, () => { pauses++; });
+		const guard = installSessionGuard(window, async input => input === "/late" ? late.promise : signedOut());
+		const old = window.fetch("/late");
+		guard.reset();
+		late.resolve(signedOut()); await old; await guard.inspected;
+		assert.equal(pauses, 0);
+		await window.fetch("/new"); await guard.inspected;
+		assert.equal(pauses, 1);
+		guard.uninstall();
 	});
 
 	it("stays silent for a non-gate 401 and for a rejected fetch", async () => {
@@ -107,6 +138,14 @@ describe("the fetch interceptor", () => {
 		second.uninstall();
 		assert.equal(window.fetch, original);
 	});
+});
+
+it("only the original account can recover a lesson", async () => {
+	const check = (response: Response) => checkWorkspace(async () => response, "original", new AbortController().signal);
+	assert.equal(await check(signedOut()), "signed-out");
+	assert.equal(await check(new Response(null, { status: 503 })), "unavailable");
+	assert.equal(await check(Response.json({ workspace: "other" })), "different");
+	assert.equal(await check(Response.json({ workspace: "original" })), "confirmed");
 });
 
 describe("probeSession", () => {

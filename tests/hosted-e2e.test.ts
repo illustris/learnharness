@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { after, before, describe, it } from "node:test";
+import { after, afterEach, before, beforeEach, describe, it, mock } from "node:test";
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
 import { NextRequest, type NextResponse } from "next/server";
 import type { AddressInfo } from "node:net";
@@ -30,6 +30,12 @@ let privateKey: CryptoKey;
 let publicJwk: JWK;
 let issuer = "";
 const revokedTokens = new Set<string>();
+let renewable = false;
+let renewals = 0;
+let grant = "";
+let failure: "reject" | "outage" | "different-user" | "wrong-azp" | "wrong-nonce" | "no-token" | undefined;
+let issuedNonce = "";
+let delayRenewal: (() => Promise<void>) | undefined;
 
 function json(res: ServerResponse, status: number, body: unknown) {
 	res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
@@ -62,6 +68,23 @@ async function provider(req: IncomingMessage, res: ServerResponse) {
 		const chunks: Buffer[] = [];
 		for await (const chunk of req) chunks.push(chunk as Buffer);
 		const body = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+		if (body.get("grant_type") === "refresh_token") {
+			renewals++;
+			assert.equal(body.get("client_id"), CLIENT_ID);
+			assert.equal(body.get("client_secret"), "synthetic-client");
+			assert.equal(body.get("refresh_token"), grant);
+			await delayRenewal?.();
+			if (failure === "outage") return json(res, 503, { error: "temporarily_unavailable" });
+			if (failure === "reject") return json(res, 400, { error: "invalid_grant" });
+			if (failure === "no-token") return json(res, 200, { access_token: "fixture-only" });
+			grant = randomBytes(32).toString("hex");
+			const idToken = await new SignJWT({ sub: failure === "different-user" ? "user-other" : "user-abc",
+				azp: failure === "wrong-azp" ? "other" : CLIENT_ID,
+				...(failure === "wrong-nonce" ? { nonce: "wrong" } : renewals % 2 ? {} : { nonce: issuedNonce }) })
+				.setProtectedHeader({ alg: "RS256", kid: "k1" }).setIssuer(issuer).setAudience(CLIENT_ID)
+				.setIssuedAt().setExpirationTime(Math.floor(Date.now() / 1000) + 300).sign(privateKey);
+			return json(res, 200, { id_token: idToken, refresh_token: grant, refresh_expires_in: 1800 });
+		}
 		assert.equal(body.get("grant_type"), "authorization_code", "standard code exchange");
 		assert.equal(body.get("client_id"), CLIENT_ID);
 		const login = codes.get(body.get("code")!);
@@ -74,6 +97,11 @@ async function provider(req: IncomingMessage, res: ServerResponse) {
 		const now = Math.floor(Date.now() / 1000);
 		const idToken = await new SignJWT({ sub: login.sub, nonce: login.nonce, email: "learner@example.com", name: "Ada Lovelace", azp: CLIENT_ID })
 			.setProtectedHeader({ alg: "RS256", kid: "k1" }).setIssuer(issuer).setAudience(CLIENT_ID).setIssuedAt(now).setExpirationTime(now + 300).sign(privateKey);
+		if (renewable) {
+			grant = randomBytes(32).toString("hex");
+			issuedNonce = login.nonce;
+			return json(res, 200, { id_token: idToken, refresh_token: grant, refresh_expires_in: 1800 });
+		}
 		return json(res, 200, { id_token: idToken, access_token: "at-" + randomBytes(8).toString("hex"), token_type: "Bearer", expires_in: 300 });
 	}
 	if (url.pathname === "/logout") {
@@ -209,3 +237,89 @@ describe("the complete sign-in journey", () => {
 
 /** The signed-in browser's cookies, carried from the sign-in test to sign-out. */
 let signedInJar: Map<string, string> | undefined;
+
+describe("renewable sign-ins", () => {
+	let clock: number;
+	beforeEach(() => {
+		clock = Date.now();
+		mock.method(Date, "now", () => clock);
+		process.env.LH_OIDC_CLIENT_SECRET = "synthetic-client";
+		renewable = true; renewals = 0; failure = undefined; delayRenewal = undefined;
+	});
+	afterEach(() => { mock.restoreAll(); });
+	async function signIn() {
+		const jar = new Map<string, string>();
+		const authorize = follow(await auth.hostedAuthLogin(new NextRequest(`${APP}/api/auth/login`)), jar);
+		const approved = await fetch(authorize, { redirect: "manual" });
+		const callback = await auth.hostedAuthCallback(new NextRequest(approved.headers.get("location")!, { headers: { cookie: cookieHeader(jar) } }));
+		follow(callback, jar);
+		assert.ok(jar.has("lh_session"));
+		const cookies = callback.headers.getSetCookie().join(";");
+		assert.ok(!cookies.includes(grant));
+		assert.match(cookies, /HttpOnly/);
+		return { cookie: cookieHeader(jar) };
+	}
+	const gate = async (headers: Record<string, string>) => proxyModule.proxy(new NextRequest(`${APP}/api/chat`, {
+		method: "POST", headers, body: JSON.stringify({ input: { type: "answer" } }),
+	}));
+	it("an expired answer and concurrent reads share one renewal without replay; rotation and logout work", async () => {
+		const headers = await signIn();
+		assert.equal((await gate(headers)).status, 200);
+		assert.equal(renewals, 0);
+		clock += 301_000;
+		const responses = await Promise.all([gate(headers), gate(headers), proxyModule.proxy(new NextRequest(`${APP}/api/chats`, { headers }))]);
+		for (const response of responses) assert.equal(response.headers.get("x-middleware-request-x-lh-user"), "user-abc");
+		assert.equal(renewals, 1);
+		assert.equal((await gate({ ...headers, "x-lh-workspace": "different-account" })).status, 401);
+		clock += 301_000;
+		assert.equal((await gate(headers)).status, 200);
+		assert.equal(renewals, 2, "uses the newly rotated grant");
+		await auth.hostedAuthLogout(new NextRequest(`${APP}/api/auth/logout`, { headers }));
+		assert.equal((await gate(headers)).status, 401);
+	});
+	it("the streamed document handler shares renewal with the gate and preserves the request body", async () => {
+		const { hostedRouteUser } = await import("../src/server/request-user.ts");
+		const headers = await signIn();
+		clock += 301_000;
+		const upload = new Request(`${APP}/api/document`, { method: "POST", headers, body: "synthetic document" });
+		const [user, response] = await Promise.all([hostedRouteUser(upload), gate(headers)]);
+		assert.ok(!(user instanceof Response));
+		assert.equal(user.sub, "user-abc");
+		assert.equal(response.status, 200);
+		assert.equal(renewals, 1);
+		assert.equal(await upload.text(), "synthetic document");
+		const stale = await proxyModule.proxy(new NextRequest(`${APP}/api/events?workspace=other`, { headers }));
+		assert.equal(stale.status, 401);
+	});
+	for (const problem of ["reject", "different-user", "wrong-azp", "wrong-nonce", "no-token"] as const) {
+		it(`requires a new sign-in on ${problem} without running the answer`, async () => {
+			const headers = await signIn();
+			clock += 301_000; failure = problem;
+			assert.equal((await gate(headers)).status, 401);
+			assert.equal((await gate(headers)).status, 401);
+			assert.equal(renewals, 1);
+		});
+	}
+	it("a temporary outage does not discard the grant or pass an expired user", async () => {
+		const headers = await signIn();
+		clock += 301_000; failure = "outage";
+		assert.equal((await gate(headers)).status, 503);
+		failure = undefined;
+		assert.equal((await gate(headers)).status, 200);
+		clock += 1801_000;
+		assert.equal((await gate(headers)).status, 401);
+		assert.equal(renewals, 2);
+	});
+	it("a pending renewal cannot restore a logged-out session", async () => {
+		const headers = await signIn();
+		clock += 301_000;
+		const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+		delayRenewal = () => { started.resolve(); return finish.promise; };
+		const response = gate(headers);
+		await started.promise;
+		await auth.hostedAuthLogout(new NextRequest(`${APP}/api/auth/logout`, { headers }));
+		finish.resolve();
+		assert.equal((await response).status, 401);
+		assert.equal((await gate(headers)).status, 401);
+	});
+});

@@ -341,11 +341,12 @@ async function checkCompaction(deps: CompactionDeps, chatId: string): Promise<vo
 		await concurrent;
 		return;
 	}
+	const record = deps.chatStore.getChat(chatId);
+	if (!record || record.archive?.holdId) return;
 	// AGY owns its native history and compaction. Preserve the structural
 	// wait above, but never generate a host summary or cut for this route.
 	if (deps.engine.model.provider === ANTIGRAVITY_PROVIDER) return;
-	const record = deps.chatStore.getChat(chatId);
-	if (!record || record.archive?.holdId || deps.canStart?.() === false) return;
+	if (deps.canStart?.() === false) return;
 	const model = deps.includeReasoning ? deps.engine.model : undefined;
 	if (projectedContextTokens(deps.projectMessages?.(record) ?? record.messages, deps.systemPromptTokens, model) <= deps.thresholdTokens) return;
 	const admitted = state().inFlight.get(key);
@@ -371,9 +372,9 @@ export function kickCompaction(buildDeps: () => CompactionDeps | null, chatId: s
 		const key = scopedId(chatId);
 		if (state().inFlight.has(key)) return;
 		const deps = buildDeps();
-		if (!deps || deps.engine.model.provider === ANTIGRAVITY_PROVIDER) return;
+		if (!deps) return;
 		const record = deps.chatStore.getChat(chatId);
-		if (!record || record.archive?.holdId || deps.canStart?.() === false) return;
+		if (!record || record.archive?.holdId || deps.engine.model.provider === ANTIGRAVITY_PROVIDER || deps.canStart?.() === false) return;
 		if (projectedContextTokens(record.messages, deps.systemPromptTokens, deps.includeReasoning ? deps.engine.model : undefined) <= deps.thresholdTokens) return;
 		return startCompaction(deps, chatId, key);
 	}).catch((error) => console.error(`[chat ${chatId}] compaction kick failed:`, error));

@@ -12,6 +12,7 @@ const endpoint = "/api/graph/render-settings";
 export function useGraphRenderSettings() {
 	const [settings, setSettings] = useState(DEFAULT_RENDER_SETTINGS);
 	const current = useRef(settings);
+	const userTouched = useRef(false);
 	const request = useRef<AbortController | null>(null);
 	const pending = useRef<Edit[] | null>([]);
 	const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -32,6 +33,7 @@ export function useGraphRenderSettings() {
 	}, []);
 	const load = useCallback(async () => {
 		cancel();
+		userTouched.current = false;
 		const controller = new AbortController();
 		request.current = controller;
 		const { signal } = controller;
@@ -55,6 +57,7 @@ export function useGraphRenderSettings() {
 	useServerResync(() => { void load(); });
 
 	const changeSettings = (edit: Edit) => {
+		userTouched.current = true;
 		current.current = edit(current.current);
 		setSettings(current.current);
 		const signal = request.current?.signal;
@@ -62,5 +65,5 @@ export function useGraphRenderSettings() {
 		if (pending.current) pending.current.push(edit);
 		else schedule(signal);
 	};
-	return { settings, changeSettings };
+	return { settings, changeSettings, userTouched };
 }

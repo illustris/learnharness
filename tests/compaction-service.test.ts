@@ -769,6 +769,8 @@ describe("learner writes while compaction runs", () => {
 	/** Over-threshold chat ending in `tail`, with a kicked compaction held
 	 *  inside its summary call until `finish()`. */
 	async function compactingChat(t: TestContext, label: string, ...tail: LhMessage[]) {
+		// This fixture bypasses app startup. Recover before compaction takes a workspace lease.
+		await (await import("../src/server/learning-archives/recovery.ts")).ensureRecovered();
 		const id = overThresholdChat(label);
 		const original = [...chatStore.getChat(id)!.messages, ...tail];
 		chatStore.saveMessages(id, original);

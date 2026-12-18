@@ -10,7 +10,7 @@ const scratch = mkdtempSync(join(tmpdir(), "lh-agy-resume-store-"));
 process.env.LH_DATA_DIR = scratch;
 after(() => rmSync(scratch, { recursive: true, force: true }));
 const { chatStore } = await import("../src/store/chats.ts");
-const { PATHS } = await import("../config.ts");
+const { userPaths } = await import("../config.ts");
 const userMessage = (id: string, content: string): LhMessage => ({ id, role: "user", content, timestamp: 1 });
 const reference = { sessionId: "private-cli-session", messageCount: 1, fingerprint: "a".repeat(64) };
 
@@ -30,7 +30,7 @@ function chatWithSideResume() {
 function holdChatRename(t: TestContext, id: string): string {
 	// Model a Windows sharing violation that outlasts retries but does not
 	// prevent the actual filesystem write. This is not a native handle test.
-	const file = join(PATHS.chats, `${id}.json`);
+	const file = join(userPaths().chats, `${id}.json`);
 	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 	Object.defineProperty(process, "platform", { value: "win32" });
 	t.after(() => Object.defineProperty(process, "platform", platform));
@@ -192,7 +192,7 @@ test("main reference survives settings changes but not prefix edits, compaction,
 	chatStore.saveSettings(chat.id, { model: { provider: "other", id: "model" } });
 	assert.deepEqual(chatStore.getChat(chat.id)!.antigravityResume, reference);
 	assert.throws(() => chatStore.saveAntigravityResume(chat.id, { ...reference, messageCount: 999 }), /Invalid Antigravity resume/);
-	const file = join(PATHS.chats, `${chat.id}.json`);
+	const file = join(userPaths().chats, `${chat.id}.json`);
 	const malformed = JSON.parse(readFileSync(file, "utf8"));
 	malformed.antigravityResume = { ...reference, fingerprint: "not-a-fingerprint" };
 	writeFileSync(file, JSON.stringify(malformed));

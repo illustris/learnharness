@@ -245,6 +245,7 @@ test("full hosted restore preserves native lessons, raw graph and portable data,
 	const antigravityResume = { sessionId: "SECRET_NATIVE", fingerprint: "a".repeat(64), messageCount: 1 };
 	save(chatFile(src, teaching.id), { ...teaching, antigravityResume,
 		sideChats: teaching.sideChats!.map(thread => ({ ...thread, antigravityResume })) });
+	const sourceBytes = readFileSync(chatFile(src, teaching.id));
 	const { source, markdown } = await seedCustomizations(src.data);
 	const state: State = load(cardsFile(src));
 	rate(state, 1700000000100);
@@ -358,7 +359,7 @@ test("full hosted restore preserves native lessons, raw graph and portable data,
 	assert.equal(requests, 0);
 	await answerImportedQuiz(dst, teaching.id);
 	assert.deepEqual(readFileSync(chatFile(bystander, teaching.id)), original);
-	assert.deepEqual(chat(src, teaching.id), teaching);
+	assert.deepEqual(readFileSync(chatFile(src, teaching.id)), sourceBytes);
 	assert.deepEqual(load(src.settings), settings);
 	assert.equal(readFileSync(join(dst.data, "unrelated"), "utf8"), "keep");
 	for (const u of [src, dst, bystander]) assert.equal(readFileSync(u.authFile, "utf8"), "{}");

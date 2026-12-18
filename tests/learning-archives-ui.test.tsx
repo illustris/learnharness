@@ -8,6 +8,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { ArchiveReview } from "../components/settings/archive-review.tsx";
 import { LearningDataSection } from "../components/settings/learning-data-section.tsx";
 import type { ImportOptions, ImportReview } from "../src/core/index.ts";
+import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { dropdownMenu } from "./helpers/dropdown.ts";
+import { installModalDom } from "./modal-dom.ts";
 
 const review: ImportReview = {
 	previewId: "preview", mode: "merge", canRestore: false, canApply: true,
@@ -43,14 +46,12 @@ it("offers a sensitive archive review, not an immediate download or import", () 
 it("shows conflicts, pauses, branch choices and text overrides without opting into any of them", () => {
 	const { document } = parseHTML(renderToStaticMarkup(<ArchiveReview review={review} options={{}} change={() => assert.fail()} disabled={false} uploadId="u" onBusy={() => assert.fail()} />));
 	const text = document.toString();
-	assert.ok(document.querySelector('option[value="restore"][disabled]'));
+	assert.equal(document.querySelector('button[aria-label="Import mode"] span:not([aria-hidden])')?.textContent, "Merge");
 	assert.match(text, /Skip \(2\)/);
 	assert.match(text, /Advance \(1\)/);
 	assert.match(text, /Both titles changed/);
 	assert.match(text, /Paused until/);
-	const conflict = document.querySelector('select[aria-label="Action for Local edits"]')!;
-	assert.deepEqual([...conflict.querySelectorAll("option")].map(option => option.value), ["skip", "fork"]);
-	assert.equal(conflict.querySelector("option[selected]")?.getAttribute("value"), "skip");
+	assert.equal(document.querySelector('button[aria-label="Action for Local edits"] span:not([aria-hidden])')?.textContent, "Skip");
 	assert.ok(document.querySelector('option[value="first"]'));
 	assert.ok(document.querySelector('option[value="second"]'));
 	assert.equal(document.querySelector('option[value="first"][selected], option[value="second"][selected]'), null);
@@ -77,8 +78,8 @@ it("prevents partial restore and never offers paid suggestions for restore, omit
 		assert.doesNotMatch(html, /Suggest paraphrases/);
 		if (preview.mode === "restore") {
 			const { document } = parseHTML(html);
-			assert.ok(document.querySelector('option[value="restore"][selected]'));
-			assert.equal(document.querySelector('select[aria-label="Action for New"]'), null);
+			assert.equal(document.querySelector('button[aria-label="Import mode"] span:not([aria-hidden])')?.textContent, "Restore");
+			assert.equal(document.querySelector('[aria-label="Action for New"]'), null);
 			assert.equal(document.querySelector('[role="radio"]:not([disabled])'), null);
 		}
 		if (options.graph === "omit") assert.doesNotMatch(html, /Enable imported prompt overrides|Link Alias/);
@@ -86,7 +87,8 @@ it("prevents partial restore and never offers paid suggestions for restore, omit
 });
 
 it("requests only on consent, cancels even while locked, resumes at the interrupted page and requires manual acceptance", async () => {
-	const { window, document } = parseHTML('<html><body><div id="root"></div></body></html>');
+	const dom = parseHTML('<html><body><div id="root"></div></body></html>');
+	const { window, document } = dom;
 	const keys = ["window", "document", "HTMLElement", "Element", "fetch", "IS_REACT_ACT_ENVIRONMENT"];
 	const saved = keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
 	const calls: { url: string; method?: string; body: unknown }[] = [];
@@ -107,12 +109,13 @@ it("requests only on consent, cancels even while locked, resumes at the interrup
 		return Response.json({ links: [], usage: { inputTokens: 20, outputTokens: 5 }, model: review.auditor, hasMore: false });
 	};
 	Object.assign(globalThis, { window, document, HTMLElement: window.HTMLElement, Element: window.Element, fetch, IS_REACT_ACT_ENVIRONMENT: true });
+	const restoreDom = installModalDom(dom);
 	const host = document.getElementById("root")!;
 	const root = createRoot(host);
 	function Harness({ preview }: { preview: ImportReview }) {
 		const [disabled, setDisabled] = useState(false);
 		const [options, setOptions] = useState<ImportOptions>({});
-		return <ArchiveReview review={preview} options={options} disabled={disabled} uploadId="u" change={next => { changes.push(next); setOptions(next); }} onBusy={value => { busy.push(value); setDisabled(value); }} />;
+		return <InteractionLayersProvider><ArchiveReview review={preview} options={options} disabled={disabled} uploadId="u" change={next => { changes.push(next); setOptions(next); }} onBusy={value => { busy.push(value); setDisabled(value); }} /></InteractionLayersProvider>;
 	}
 	async function click(label: string) {
 		const control = [...host.querySelectorAll("button")].find(button => button.textContent === label);
@@ -130,6 +133,10 @@ it("requests only on consent, cancels even while locked, resumes at the interrup
 	}
 	try {
 		await act(async () => root.render(<Harness preview={review} />));
+		const mode = host.querySelector<HTMLButtonElement>('button[aria-label="Import mode"]')!;
+		await act(async () => mode.click());
+		assert.ok(dropdownMenu(mode).querySelector('[value="restore"][disabled]'));
+		await act(async () => mode.click());
 		assert.equal(calls.length, 0);
 		await click("Suggest paraphrases");
 		const request = { url: "/api/learning-archives/uploads/u/suggest", method: "POST" };
@@ -151,7 +158,12 @@ it("requests only on consent, cancels even while locked, resumes at the interrup
 		assert.match(host.textContent!, /Suggested paraphrase:/);
 		assert.deepEqual(changes, []);
 		await select("Link Incoming 0 to destination", "existing");
-		await select("Action for Local edits", "fork");
+		const action = host.querySelector<HTMLButtonElement>('button[aria-label="Action for Local edits"]')!;
+		await act(async () => action.click());
+		const choices = dropdownMenu(action).querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]');
+		assert.deepEqual([...choices].map(option => option.getAttribute("value")), ["skip", "fork"]);
+		assert.equal(choices[0]!.getAttribute("aria-checked"), "true");
+		await act(async () => choices[1]!.click());
 		assert.deepEqual(changes.at(-1), { links: [{ id: "new0", linkTo: "existing" }], sessionActions: { a: { action: "fork" } } });
 		await act(async () => root.render(<Harness preview={{ ...review, previewId: "fresh" }} />));
 		assert.doesNotMatch(host.textContent!, /Suggested paraphrase:|32 input/);
@@ -160,6 +172,7 @@ it("requests only on consent, cancels even while locked, resumes at the interrup
 		assert.equal(calls.length, 4);
 	} finally {
 		await act(async () => root.unmount());
+		restoreDom();
 		for (const [key, descriptor] of saved) {
 			if (descriptor) Object.defineProperty(globalThis, key, descriptor);
 			else Reflect.deleteProperty(globalThis, key);

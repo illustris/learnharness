@@ -42,9 +42,10 @@ applies the same checks in its handler so the upload body stays intact.
 
 1. The three auth routes (`/api/auth/login`, `/callback`, `/logout`) are public.
 2. Every other request must carry a verified session cookie (`lh_session`). For
-   renewable sessions this is an opaque browser-session handle. The server
-   keeps the tokens in memory. Without a refresh grant the cookie holds the
-   provider's ID token, verified against its JWKS.
+   renewable sessions this is an opaque, persistent handle, valid for at most
+   30 days with a seven-day idle limit. Shorter provider limits still apply.
+   Without a refresh grant the cookie holds the provider's ID token, verified
+   against its JWKS, and expires with it.
 3. An anonymous `/api` request gets `401 {"error":"Not signed in"}`; an anonymous
    page request is redirected to the login route, remembering where it was going.
 4. A signed-in request is handed to the handler with the user's identity in
@@ -57,11 +58,12 @@ Two failure modes are kept strictly apart:
 - an **unreachable** identity provider means `503`, never "signed out" — an
   outage must not appear to every user as being logged out.
 
-If the session cannot be renewed, keep the lesson tab open. Sign in with the
-same account in the new tab, then return to the lesson. LearnHarness checks
-the saved chat before enabling input. If the question still needs an answer,
-review the draft and submit it yourself. Signing in never resends it. Drafts
-stay in the original tab; closing or reloading it can lose unsaved work.
+LearnHarness checks the session during active use and when you return to a
+tab. If you need to sign in again, an idle page returns to the same URL after
+sign-in. If there's unsaved work, keep the original tab open and use **Sign in**.
+The sign-in window closes automatically. If popups are blocked, use **Open a
+sign-in tab**. LearnHarness verifies the account and checks what was saved
+before enabling input. Signing in never resends your answer.
 
 ## What each user owns
 
@@ -171,8 +173,11 @@ These are deliberate owner decisions, stated plainly rather than hidden:
   user's root is created `0700` so no other OS user can enter it; files inside
   keep the process umask (typically `644`). The app does not defend against the
   service account's own user reading the data directory.
-- **Renewable sign-ins are process-local.** Restarting the server requires
-  signing in again. The provider's session limits still apply.
+- **Renewable sign-ins survive restarts.** Keep the private `.hosted-sessions`
+  directory under `LH_DATA_DIR` out of learner shares. The browser handle and
+  configured state key (or client secret if no state key is set) protect these
+  records. Rotating that key requires a fresh sign-in. On shared devices,
+  sign out explicitly rather than just closing the browser.
 
 ## Verification
 

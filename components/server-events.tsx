@@ -25,7 +25,8 @@
  * precedent, components/session.ts).
  */
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { checkWorkspace, signedOutBody, workspaceRequest } from "./session-auth";
+import { checkWorkspace, signedOutBody, watchSessionActivity, workspaceRequest } from "./session-auth";
+import { isDictationActive } from "./dictation-state";
 import { IMPORT_SETTINGS_SECTIONS, SERVER_EVENT_TYPES, type ImportSettingsSection, type ServerEventType, type ServerEvents } from "@/src/core";
 import { notifySettingsSaved } from "./settings-signal";
 
@@ -79,12 +80,13 @@ export async function isSignedOutResponse(response: Response): Promise<boolean> 
 	}
 }
 
-/** The return path belongs to the separate sign-in tab. */
+/** A normal page or the dedicated popup completion endpoint. */
 export function sessionExpiredLocation(pathname: string): string {
 	return `/api/auth/login?returnTo=${encodeURIComponent(pathname || "/")}`;
 }
 
 export interface SessionGuardHandle {
+	readonly pendingWrite: boolean;
 	/** Ignore late responses from before the successful sign-in. */
 	reset(): void;
 	/** Resolves once every response the guard has seen so far has been
@@ -102,6 +104,7 @@ export function installSessionGuard(target: Window, fetchImpl: typeof fetch = ta
 	const original = target.fetch;
 	let announced = false;
 	let generation = 0;
+	let writes = 0;
 	// Inspections in flight; `inspected` awaits a snapshot of this set.
 	const pending = new Set<Promise<void>>();
 	const announce = () => {
@@ -114,9 +117,13 @@ export function installSessionGuard(target: Window, fetchImpl: typeof fetch = ta
 		const request = workspace ? workspaceRequest(input, init, target.location.origin, workspace) : init;
 		const result = fetchImpl(input, request);
 		if (workspace && request === init) return result;
+		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+		const write = !/^(GET|HEAD|OPTIONS)$/i.test(method);
+		if (write) writes++;
 		const inspection = result.then(async (response) => {
 			if (await isSignedOutResponse(response) && revision === generation) announce();
 		}, () => undefined).then(() => {
+			if (write) writes--;
 			pending.delete(inspection);
 		});
 		pending.add(inspection);
@@ -124,6 +131,7 @@ export function installSessionGuard(target: Window, fetchImpl: typeof fetch = ta
 	};
 	target.fetch = wrapped;
 	return {
+		get pendingWrite() { return writes !== 0; },
 		reset() { generation++; announced = false; },
 		get inspected() {
 			// Snapshot the CURRENT inspection set: resolves once everything
@@ -164,6 +172,7 @@ export function createNotifyHub() {
 	const byType = new Map<string, Set<(data: never) => void>>();
 	const resyncs = new Set<(change: Resync) => void>();
 	const lessons = new Set<LessonRecovery>();
+	const drafts = new Set<() => boolean>();
 	let paused = false;
 	let opened = false;
 	let revision = new AbortController();
@@ -177,6 +186,14 @@ export function createNotifyHub() {
 		}
 	}
 	return {
+		onDraftCheck(check: () => boolean) {
+			drafts.add(check);
+			return () => { drafts.delete(check); };
+		},
+		hasDraft() {
+			for (const check of drafts) if (check()) return true;
+			return false;
+		},
 		onSignInRequired(lesson: LessonRecovery) {
 			lessons.add(lesson);
 			if (paused) lesson.pause();
@@ -266,6 +283,12 @@ const EventsContext = createContext<ReturnType<typeof createNotifyHub> | null>(n
 /** Transport adapters may also be mounted in isolation with an injected bridge. */
 export function useNotifyHub() { return useContext(EventsContext); }
 
+/** Ask the mounted editors at expiry, not at render or on every keystroke. */
+export function useUnsavedWork(check: () => boolean) {
+	const hub = useNotifyHub();
+	useLayoutEffect(() => hub?.onDraftCheck(check), [hub, check]);
+}
+
 type RecoveryResult = "signed-out" | "different" | "unavailable" | "unsynced" | "confirmed";
 type Recovery = () => Promise<RecoveryResult>;
 const RecoveryContext = createContext<Recovery | null>(null);
@@ -281,21 +304,58 @@ export function ServerEventsProvider({ children, connect, workspace }: { childre
 		const original = window.fetch.bind(window);
 		const guard = installSessionGuard(window, original, workspace);
 		const lifetime = new AbortController();
-		const onExpired = () => {
-			hub.pause();
-			setRecovery(() => check);
-		};
-		const check = async (): Promise<RecoveryResult> => {
+		let expired = false;
+		let keepPage = false;
+		let showingDialog = false;
+		let checking: Promise<RecoveryResult> | undefined;
+		const verify = async (): Promise<RecoveryResult> => {
 			const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(20_000)]);
 			const account = await checkWorkspace(original, workspace, signal);
 			if (account !== "confirmed") return account;
-			if (!await hub.recover(signal)) return "unsynced";
+			if (signal.aborted || !await hub.recover(signal)) return "unsynced";
+			expired = showingDialog = false;
 			guard.reset();
 			setRecovery(null);
 			return "confirmed";
 		};
+		const check = () => checking ??= verify().finally(() => { checking = undefined; });
+		const needsPage = () => {
+			try {
+				return hub.hasDraft() || isDictationActive() || !!document.querySelector('[role="dialog"], [data-plugin-view-scroll]') ||
+					Array.from(document.querySelectorAll<HTMLInputElement>('input[type="file"]')).some(input => input.files?.length) ||
+					new URLSearchParams(window.location.search).has("prompt");
+			} catch { return true; } // An unavailable editor cannot certify a clean page.
+		};
+		const recoverOrRedirect = async () => {
+			if (showingDialog || !document.hasFocus() || document.visibilityState !== "visible") return;
+			const result = await check();
+			if (!expired || showingDialog || lifetime.signal.aborted || !document.hasFocus() || document.visibilityState !== "visible") return;
+			// Recheck at the last possible moment: the learner could have
+			// started editing while the account request was in flight.
+			if (result === "signed-out" && !keepPage && !guard.pendingWrite && !needsPage()) {
+				const { pathname, search, hash } = window.location;
+				window.location.replace(sessionExpiredLocation(pathname + search + hash));
+				return;
+			}
+			showingDialog = true;
+			setRecovery(() => check);
+		};
+		const onExpired = () => {
+			if (expired) return;
+			expired = true;
+			keepPage = guard.pendingWrite || needsPage();
+			hub.pause();
+			void recoverOrRedirect();
+		};
 		window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+		const stopActivity = watchSessionActivity(window, async () => {
+			if (expired) return recoverOrRedirect();
+			await probeSession((url, init) => window.fetch(url, {
+				...init, headers: { "x-lh-active": "1" }, signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(15_000)]),
+			}));
+		});
 		return () => {
+			stopActivity();
 			lifetime.abort();
 			window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
 			guard.uninstall();
@@ -305,21 +365,18 @@ export function ServerEventsProvider({ children, connect, workspace }: { childre
 		// A 401 permanently closes EventSource. Recreate it after recovery;
 		// its open event refreshes subscribers without replaying any writes.
 		if (recovery) return;
-		let probing = false, closed = false;
+		let probing = false;
 		const onChannelError = () => {
 			if (!workspace || probing) return;
 			probing = true;
-			void probeSession().then((state) => {
-				probing = false;
-				if (!closed && state === "signed-out") window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
-			});
+			// The guarded fetch owns expiry detection for probes too.
+			void probeSession().finally(() => { probing = false; });
 		};
 		const stopSettings = hub.onResync(({ sections }) => {
 			for (const section of sections) notifySettingsSaved(section);
 		});
 		const disconnect = wireSource(connect ? connect() : openEventsChannel(workspace), hub, onChannelError);
 		return () => {
-			closed = true;
 			disconnect();
 			stopSettings();
 		};

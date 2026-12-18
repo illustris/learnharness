@@ -12,6 +12,9 @@
  */
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { after, afterEach, before, beforeEach, describe, it, mock } from "node:test";
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
@@ -33,6 +36,7 @@ const revokedTokens = new Set<string>();
 let renewable = false;
 let renewals = 0;
 let grant = "";
+let refreshLifetime = 1800;
 let failure: "reject" | "outage" | "different-user" | "wrong-azp" | "wrong-nonce" | "no-token" | undefined;
 let issuedNonce = "";
 let delayRenewal: (() => Promise<void>) | undefined;
@@ -83,7 +87,7 @@ async function provider(req: IncomingMessage, res: ServerResponse) {
 				...(failure === "wrong-nonce" ? { nonce: "wrong" } : renewals % 2 ? {} : { nonce: issuedNonce }) })
 				.setProtectedHeader({ alg: "RS256", kid: "k1" }).setIssuer(issuer).setAudience(CLIENT_ID)
 				.setIssuedAt().setExpirationTime(Math.floor(Date.now() / 1000) + 300).sign(privateKey);
-			return json(res, 200, { id_token: idToken, refresh_token: grant, refresh_expires_in: 1800 });
+			return json(res, 200, { id_token: idToken, refresh_token: grant, refresh_expires_in: refreshLifetime });
 		}
 		assert.equal(body.get("grant_type"), "authorization_code", "standard code exchange");
 		assert.equal(body.get("client_id"), CLIENT_ID);
@@ -100,7 +104,7 @@ async function provider(req: IncomingMessage, res: ServerResponse) {
 		if (renewable) {
 			grant = randomBytes(32).toString("hex");
 			issuedNonce = login.nonce;
-			return json(res, 200, { id_token: idToken, refresh_token: grant, refresh_expires_in: 1800 });
+			return json(res, 200, { id_token: idToken, refresh_token: grant, refresh_expires_in: refreshLifetime });
 		}
 		return json(res, 200, { id_token: idToken, access_token: "at-" + randomBytes(8).toString("hex"), token_type: "Bearer", expires_in: 300 });
 	}
@@ -119,7 +123,10 @@ let auth: typeof import("../src/server/hosted-auth.ts");
 let proxyModule: typeof import("../proxy.ts");
 let oidc: typeof import("../src/server/oidc.ts");
 
+const root = mkdtempSync(join(tmpdir(), "learn-signin-"));
 before(async () => {
+	process.env.LH_DATA_DIR = root;
+	delete process.env.LH_OIDC_STATE_KEY;
 	const pair = await generateKeyPair("RS256");
 	privateKey = pair.privateKey;
 	publicJwk = await exportJWK(pair.publicKey);
@@ -138,6 +145,7 @@ before(async () => {
 	oidc = await import("../src/server/oidc.ts");
 });
 after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+after(() => rmSync(root, { recursive: true, force: true }));
 
 /** Follow a redirect the way a browser would, recording Set-Cookie. */
 function follow(response: Response, jar: Map<string, string>): URL {
@@ -245,6 +253,7 @@ describe("renewable sign-ins", () => {
 		mock.method(Date, "now", () => clock);
 		process.env.LH_OIDC_CLIENT_SECRET = "synthetic-client";
 		renewable = true; renewals = 0; failure = undefined; delayRenewal = undefined;
+		refreshLifetime = 1800;
 	});
 	afterEach(() => { mock.restoreAll(); });
 	async function signIn() {
@@ -256,12 +265,44 @@ describe("renewable sign-ins", () => {
 		assert.ok(jar.has("lh_session"));
 		const cookies = callback.headers.getSetCookie().join(";");
 		assert.ok(!cookies.includes(grant));
+		assert.match(cookies, /lh_session=lh1_[^;]+; Path=\/; Max-Age=2592000; HttpOnly; SameSite=Lax/);
 		assert.match(cookies, /HttpOnly/);
 		return { cookie: cookieHeader(jar) };
 	}
 	const gate = async (headers: Record<string, string>) => proxyModule.proxy(new NextRequest(`${APP}/api/chat`, {
 		method: "POST", headers, body: JSON.stringify({ input: { type: "answer" } }),
 	}));
+	it("only an active check renews early; regular requests still renew on demand", async () => {
+		const headers = await signIn();
+		const check = (active: boolean) => proxyModule.proxy(new NextRequest(`${APP}/api/auth/session`, {
+			headers: { ...headers, ...(active ? { "x-lh-active": "1" } : {}) },
+		}));
+		await check(true);
+		clock += 240_000;
+		await check(false);
+		assert.equal(renewals, 0);
+		await Promise.all([check(true), check(true)]);
+		assert.equal(renewals, 1);
+		clock += 90_000;
+		assert.equal((await gate(headers)).status, 200);
+		assert.equal(renewals, 1);
+	});
+	it("read-only background traffic cannot extend idle expiry; active use cannot exceed the hard limit", async () => {
+		const day = 86_400_000;
+		refreshLifetime = 7 * 86_400;
+		const passive = await signIn();
+		clock += 6 * day;
+		assert.equal((await proxyModule.proxy(new NextRequest(`${APP}/api/chats`, { headers: passive }))).status, 200);
+		clock += day;
+		assert.equal((await gate(passive)).status, 401);
+		const active = await signIn();
+		for (let n = 0; n < 4; n++) {
+			clock += 6 * day;
+			assert.equal((await gate(active)).status, 200);
+		}
+		clock += 6 * day;
+		assert.equal((await gate(active)).status, 401);
+	});
 	it("an expired answer and concurrent reads share one renewal without replay; rotation and logout work", async () => {
 		const headers = await signIn();
 		assert.equal((await gate(headers)).status, 200);

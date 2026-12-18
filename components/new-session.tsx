@@ -20,7 +20,7 @@ import { OPENING_PROMPT_FAILURE } from "@/components/opening-prompt";
 import { SessionStarter } from "@/components/start-session";
 import type { CaptureClipboardSubmission } from "./plugin-submission-adapters";
 import type { ChatSettings, GraphSnapshot } from "@/src/core";
-import { useNotifyHub, useServerResync } from "./server-events";
+import { useNotifyHub, useServerResync, useUnsavedWork } from "./server-events";
 
 /** The draft's pick set (owner round 10): the SAME shape the home pick
  *  bar lifts — resolved nodes as the learner SAW them at pick time. */
@@ -282,6 +282,7 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 	const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(null);
 	const pickerRequest = useRef<AbortController | null>(null);
 	const hub = useNotifyHub();
+	useUnsavedWork(() => !!textRef.current || startingRef.current || picksRef.current.length > 0);
 	const pickerRevision = useRef<AbortSignal | undefined>(undefined);
 	const opening = useRef(false);
 	const readPicker = async () => {

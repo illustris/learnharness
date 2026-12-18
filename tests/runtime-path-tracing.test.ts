@@ -50,8 +50,9 @@ test("plugin runtime and background capture paths never become deployment assets
 	}
 });
 
-test("independent plugin-data and provider-debug filename producers retain their opt-outs", () => {
+test("sign-in, plugin-data and provider-debug filenames retain their opt-outs", () => {
 	for (const [relative, matches, count] of [
+		["src/store/hosted-sessions.ts", (_call: ts.CallExpression) => true, 1],
 		["src/store/plugin-data-paths.ts", (_call: ts.CallExpression) => true, 3],
 		["src/store/plugin-task-records.ts", (call: ts.CallExpression) => call.arguments.length === 2 && ts.isStringLiteral(call.arguments[1]!) && call.arguments[1]!.text === "tasks", 2],
 		["src/server/plugin-inference.ts", (call: ts.CallExpression) => call.arguments.length === 2 && ts.isStringLiteral(call.arguments[1]!) && call.arguments[1]!.text === "usage.jsonl", 1],

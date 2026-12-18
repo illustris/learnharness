@@ -22,14 +22,57 @@ export function workspaceRequest(input: RequestInfo | URL, init: RequestInit | u
 	return { ...init, headers };
 }
 
-/** Reauthentication is always in a separate tab. The original document owns
- * its drafts; the new one receives neither the lesson URL nor its contents. */
+/** Verify the original account before unlocking any in-memory work. */
 export async function checkWorkspace(fetchImpl: typeof fetch, expected: string, signal: AbortSignal) {
 	try {
 		const response = await fetchImpl("/api/auth/session", { cache: "no-store", signal });
-		if (response.status === 401) return "signed-out";
+		if (response.status === 401 && signedOutBody(401, await response.text())) return "signed-out";
 		if (!response.ok) return "unavailable";
 		const body = await response.json();
+		if (typeof body?.workspace !== "string") return "unavailable";
 		return body.workspace === expected ? "confirmed" : "different";
 	} catch { return "unavailable"; }
+}
+
+/** Only real foreground interactions extend the activity window. Browser
+ * suspension can delay timers arbitrarily, so compare wall time on every tick. */
+export function watchSessionActivity(target: Window, check: () => Promise<void>) {
+	const doc = target.document;
+	const visible = () => doc.visibilityState === "visible" && doc.hasFocus();
+	let lastInput = visible() ? Date.now() : -Infinity;
+	let lastCheck = -Infinity;
+	let pending = false;
+	const probe = () => {
+		if (pending || !visible() || Date.now() - lastCheck < 1_000) return;
+		lastCheck = Date.now();
+		pending = true;
+		void check().finally(() => { pending = false; });
+	};
+	const resume = () => {
+		if (!visible()) return;
+		lastInput = Date.now();
+		probe();
+	};
+	const input = (event: Event) => {
+		if (!event.isTrusted || !visible()) return;
+		if (Date.now() - lastInput >= 5 * 60_000) probe();
+		lastInput = Date.now();
+	};
+	const inputs = ["pointerdown", "keydown", "input", "wheel", "touchmove"];
+	for (const name of inputs) target.addEventListener(name, input, { capture: true, passive: true });
+	doc.addEventListener("visibilitychange", resume);
+	target.addEventListener("focus", resume);
+	target.addEventListener("pageshow", resume);
+	target.addEventListener("online", resume);
+	const timer = target.setInterval(() => {
+		if (Date.now() - lastInput < 5 * 60_000) probe();
+	}, 60_000);
+	return () => {
+		target.clearInterval(timer);
+		for (const name of inputs) target.removeEventListener(name, input, true);
+		doc.removeEventListener("visibilitychange", resume);
+		target.removeEventListener("focus", resume);
+		target.removeEventListener("pageshow", resume);
+		target.removeEventListener("online", resume);
+	};
 }

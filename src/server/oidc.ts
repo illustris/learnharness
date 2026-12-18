@@ -197,7 +197,7 @@ export function safeReturnTo(value: string | null | undefined): string {
 	if (!value || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\") || value.includes("\\")) return "/";
 	try {
 		const url = new URL(value, "http://local.invalid");
-		if (url.origin !== "http://local.invalid") return "/";
+		if (url.origin !== "http://local.invalid" || url.pathname.startsWith("//")) return "/";
 		return `${url.pathname}${url.search}${url.hash}`;
 	} catch {
 		return "/";

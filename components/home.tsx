@@ -22,6 +22,7 @@ import { SessionStarter } from "@/components/start-session";
 import type { CaptureClipboardSubmission } from "./plugin-submission-adapters";
 import { resolveSettings, type TurnUsage, type UserSettings } from "@/src/core";
 import { useSettingsSaved } from "./settings-signal";
+import { useUnsavedWork } from "./server-events";
 
 const TOP_ROW = "pointer-events-none absolute inset-x-0 top-0 flex items-center gap-2 px-3 py-2";
 
@@ -127,6 +128,7 @@ export function Home({
 	const [chainSelectOpen, setChainSelectOpen] = useState(false);
 	// The chain table is CONTROLLED off this id set (the lifted pick).
 	const pickedIds = useMemo(() => new Set(practiceProps.map((p) => p.id)), [practiceProps]);
+	useUnsavedWork(() => !!topicRef.current || startingRef.current || pickedIds.size > 0);
 
 	/* FINISH DICTATION FIRST (owner, 2026-10-01): Enter may arrive while a
 	 * run is live with the topic still deferred in the run's buffer — stop

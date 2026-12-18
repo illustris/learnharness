@@ -338,6 +338,7 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 		if (current) void fetch(`/api/chats/${chatId}/side-chats/${current.threadId}/stop`, { method: "POST" }).catch(() => {});
 	}, [chatId]);
 	return { state, threads, open, close, restorePanel, leavePanel, ask, stop, draftFor, saveDraft, currentSegmentId: sideSegmentId(messages),
+		hasDraft: () => !!stateRef.current?.pendingPassage || !!stateRef.current?.failedQuestion || [...drafts.current.values()].some(Boolean),
 		expand: () => changeMode("panel"),
 		float: () => changeMode("popover"),
 		hasHistory: (sourceMessageId: string) => {

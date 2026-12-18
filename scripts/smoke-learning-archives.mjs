@@ -28,7 +28,7 @@ const id = `chat_${randomUUID()}`;
 const title = 'Counting pairs';
 const date = '2026-01-01T00:00:00.000Z';
 const section = '[data-testid="learning-data"]';
-const action = `${section} select[aria-label="Action for ${title}"]`;
+const action = `${section} button[aria-label="Action for ${title}"]`;
 const desktop = { width: 1280, height: 900 };
 let interrupt;
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
@@ -311,11 +311,12 @@ async function transfer(page, dir, file) {
 	assert.deepEqual(files(), [`${id}.json`]);
 	stage = 'fork conflict';
 	await upload();
-	assert.equal(await page.$eval(action, el => el.value), 'skip');
-	await page.select(action, 'fork');
+	assert.equal(await page.$eval(action, el => el.firstElementChild.textContent), 'Skip');
+	await page.locator(action).click();
+	await page.locator('[role="menuitemradio"][value="fork"]').click();
 	assert.ok(await page.$eval(control('Apply import'), button => button.disabled));
 	await click(page, 'Refresh preview');
-	await page.waitForFunction(sel => document.querySelector(sel)?.value === 'fork' && !document.querySelector(sel).disabled, {}, action);
+	await page.waitForFunction(sel => document.querySelector(sel)?.firstElementChild?.textContent === 'Fork' && !document.querySelector(sel).disabled, {}, action);
 	await capture(page, action, 'fork');
 	const apply = async () => {
 		await click(page, 'Apply import');
@@ -342,7 +343,7 @@ async function transfer(page, dir, file) {
 	await page.waitForSelector('[aria-label="Open sidebar"][aria-hidden="false"]');
 	await settings(page);
 	await upload();
-	assert.equal(await page.$eval(action, el => el.value), 'skip');
+	assert.equal(await page.$eval(action, el => el.firstElementChild.textContent), 'Skip');
 	await page.waitForFunction(sel => /identical/i.test(document.querySelector(sel).innerText), {}, section);
 	await apply();
 	assert.deepEqual(files(), after);

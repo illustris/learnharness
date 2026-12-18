@@ -49,9 +49,8 @@ function Sessions({ review, options, change, disabled }: ReviewProps) {
 						<div className="flex flex-wrap items-center justify-between gap-2">
 							<span className="min-w-0 font-medium">{title}</span>
 							{!restore && <ThinSelect ariaLabel={`Action for ${title}`} disabled={disabled || row.choices.length === 1}
-								value={choice?.action ?? row.action} onChange={next => choose(row.id, next as ArchiveAction, choice?.targetId)}>
-								{row.choices.map(value => <option key={value} value={value}>{actionNames[value]}</option>)}
-							</ThinSelect>}
+								value={choice?.action ?? row.action} onChange={next => choose(row.id, next, choice?.targetId)}
+								options={row.choices.map(value => ({ value, label: actionNames[value] }))} />}
 						</div>
 						<p className="text-muted-foreground">{row.status} · {row.id}{row.targetId && row.targetId !== row.id && ` → ${row.targetId}`}</p>
 						{row.reasons.map((reason, i) => <p key={i}>{reason}</p>)}
@@ -236,11 +235,10 @@ export function ArchiveReview(props: ReviewProps) {
 		<SettingsRow label="Import mode" hint={review.canRestore
 			? "Restore available. Restoring imports every session and preserves graph IDs. It can replace portable preferences. Merge keeps existing preferences."
 			: "Restore requires a whole workspace archive and a destination with no sessions, jobs, graph data, sources, organization or Flashcards. Merge keeps existing data."}>
-			<ThinSelect ariaLabel="Import mode" value={mode} disabled={disabled} onChange={value => change(value === "restore"
+			<ThinSelect ariaLabel="Import mode" className="shrink-0" value={mode} disabled={disabled} onChange={value => change(value === "restore"
 				? { mode: "restore", graph: "preserve" }
-				: { ...options, mode: "merge", enablePrompts: false })}>
-				<option value="merge">Merge</option><option value="restore" disabled={!review.canRestore}>Restore</option>
-			</ThinSelect>
+				: { ...options, mode: "merge", enablePrompts: false })}
+				options={[{ value: "merge", label: "Merge" }, { value: "restore", label: "Restore", disabled: !review.canRestore }]} />
 		</SettingsRow>
 		<SettingsRow label="Graph evidence" hint={mode === "restore" ? "Restore includes the full graph. Choose Merge to omit it."
 			: "Omit imports sessions only, without graph coverage, notes or workspace preferences. References may be unbound."}>

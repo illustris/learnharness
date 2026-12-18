@@ -18,7 +18,8 @@ const { writeSettings } = await import("../src/store/settings.ts");
 const { authStore, writeCustomSttAuth } = await import("../src/store/auth.ts");
 const { PUT: putSettings } = await import("../app/api/settings/[section]/route.ts");
 const { GET: getSettings } = await import("../app/api/settings/route.ts");
-const { SETTINGS_FILE } = await import("../config.ts");
+const { settingsFile } = await import("../config.ts");
+const SETTINGS_FILE = settingsFile();
 
 const defaults: Required<DictationSettings> = {
 	engine: "openai", language: "en", customBaseUrl: "", customModel: "", groqModel: "whisper-large-v3-turbo",

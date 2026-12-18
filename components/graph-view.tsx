@@ -989,7 +989,7 @@ export function GraphView({
 	const [query, setQuery] = useState("");
 	// Surface-scoped Find: the chains overlay owns it while open.
 	const searchInputRef = useRef<HTMLInputElement>(null);
-	const { settings, changeSettings } = useGraphRenderSettings();
+	const { settings, changeSettings, userTouched } = useGraphRenderSettings();
 	const regionTuning = settings.regions;
 	const physicsTuning = settings.physics;
 

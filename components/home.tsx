@@ -128,7 +128,7 @@ export function Home({
 	const [chainSelectOpen, setChainSelectOpen] = useState(false);
 	// The chain table is CONTROLLED off this id set (the lifted pick).
 	const pickedIds = useMemo(() => new Set(practiceProps.map((p) => p.id)), [practiceProps]);
-	useUnsavedWork(() => !!topicRef.current || startingRef.current || pickedIds.size > 0);
+	useUnsavedWork(() => !!topicRef.current || !!startingRef.current || pickedIds.size > 0);
 
 	/* FINISH DICTATION FIRST (owner, 2026-10-01): Enter may arrive while a
 	 * run is live with the topic still deferred in the run's buffer — stop

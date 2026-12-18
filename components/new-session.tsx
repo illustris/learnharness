@@ -282,7 +282,7 @@ export function NewSession({ initialConfigured, mode = "teach" }: { initialConfi
 	const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(null);
 	const pickerRequest = useRef<AbortController | null>(null);
 	const hub = useNotifyHub();
-	useUnsavedWork(() => !!textRef.current || startingRef.current || picksRef.current.length > 0);
+	useUnsavedWork(() => !!textRef.current || !!startingRef.current || picksRef.current.length > 0);
 	const pickerRevision = useRef<AbortSignal | undefined>(undefined);
 	const opening = useRef(false);
 	const readPicker = async () => {

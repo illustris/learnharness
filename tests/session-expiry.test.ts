@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createNotifyHub, installSessionGuard, isSignedOutResponse, probeSession, SESSION_EXPIRED_EVENT, sessionExpiredLocation, wireSource, type NotifySource } from "../components/server-events.tsx";
-import { checkWorkspace } from "../components/session-auth.ts";
+import { checkWorkspace, watchSessionActivity } from "../components/session-auth.ts";
 
 const signedOut = () => Response.json({ error: "Not signed in" }, { status: 401 });
 
@@ -123,6 +123,18 @@ describe("the fetch interceptor", () => {
 		again.uninstall();
 	});
 
+	it("keeps the original page when an expired write has just returned", async () => {
+		const window = fakeWindow();
+		const handle = installSessionGuard(window, async () => signedOut());
+		let protectedDraft = false;
+		window.addEventListener(SESSION_EXPIRED_EVENT, () => { protectedDraft = handle.pendingWrite; });
+		await window.fetch("/api/chat", { method: "POST" });
+		await handle.inspected;
+		assert.equal(protectedDraft, true);
+		assert.equal(handle.pendingWrite, false);
+		handle.uninstall();
+	});
+
 	it("uninstall restores exactly the fetch that was there", async () => {
 		const window = fakeWindow();
 		const original = window.fetch;
@@ -146,6 +158,46 @@ it("only the original account can recover a lesson", async () => {
 	assert.equal(await check(new Response(null, { status: 503 })), "unavailable");
 	assert.equal(await check(Response.json({ workspace: "other" })), "different");
 	assert.equal(await check(Response.json({ workspace: "original" })), "confirmed");
+});
+
+it("foreground checks stop on inactivity, resume on return and coalesce wake signals", async t => {
+	let clock = 1000, checks = 0, focused = true;
+	t.mock.method(Date, "now", () => clock);
+	const document = Object.assign(new EventTarget(), { visibilityState: "visible", hasFocus: () => focused });
+	let tick!: () => void;
+	const win = Object.assign(new EventTarget(), {
+		document, setInterval(fn: () => void) { tick = fn; return 1; }, clearInterval() {},
+	});
+	const stop = watchSessionActivity(win as unknown as Window, async () => { checks++; });
+	clock += 60_000; tick(); await Promise.resolve();
+	assert.equal(checks, 1);
+	document.visibilityState = "hidden";
+	clock += 60_000; tick(); win.dispatchEvent(new Event("focus"));
+	assert.equal(checks, 1);
+	document.visibilityState = "visible"; focused = false;
+	document.dispatchEvent(new Event("visibilitychange")); tick();
+	assert.equal(checks, 1);
+	focused = true;
+	win.dispatchEvent(new Event("focus")); document.dispatchEvent(new Event("visibilitychange"));
+	await Promise.resolve();
+	assert.equal(checks, 2);
+	clock += 6 * 60_000; tick();
+	assert.equal(checks, 2, "a forgotten foreground tab is idle too");
+	win.dispatchEvent(new Event("pageshow")); await Promise.resolve();
+	assert.equal(checks, 3);
+	stop(); clock += 60_000; win.dispatchEvent(new Event("focus"));
+	assert.equal(checks, 3);
+});
+
+it("decides from live drafts and never carries a previous lesson's draft guard forward", () => {
+	const hub = createNotifyHub();
+	let text = "";
+	const off = hub.onDraftCheck(() => !!text);
+	assert.equal(hub.hasDraft(), false);
+	text = "answer typed during the session check";
+	assert.equal(hub.hasDraft(), true);
+	off();
+	assert.equal(hub.hasDraft(), false);
 });
 
 describe("probeSession", () => {

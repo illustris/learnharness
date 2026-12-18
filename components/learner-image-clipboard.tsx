@@ -7,6 +7,7 @@ import type { CaptureClipboardSubmission } from "./plugin-submission-adapters";
 import { useOptionalInteractionLayers } from "./interaction-layers";
 import { isInteractionScopeEligible } from "./plugin-input-focus";
 import { useSessionMermaid } from "./session-overlay";
+import { useUnsavedWork } from "./server-events";
 
 /** Native field owners choose the draft lifetime; the hook only binds the
  * eligible editor, rendering and acknowledgment to that draft. */
@@ -14,6 +15,7 @@ export function useLearnerImageClipboard(enabled: boolean, owner?: ClipboardImag
 	const controller = useOptionalInteractionLayers();
 	const [local] = useState(() => new ClipboardImageDraft());
 	const draft = owner ?? local;
+	useUnsavedWork(() => draft.images.length > 0);
 	const [, refresh] = useReducer(n => n + 1, 0);
 	const [hidden, setHidden] = useState<{ draft: ClipboardImageDraft; ids: ReadonlySet<number> }>();
 	const captureFrom = (source: ClipboardImageDraft): ReturnType<CaptureClipboardSubmission> => {

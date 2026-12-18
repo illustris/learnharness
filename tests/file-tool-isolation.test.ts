@@ -66,6 +66,15 @@ describe("the pure rule", () => {
 });
 
 describe("resolveSourcePath under the real guard", () => {
+	it("protects the server sign-in store even via a workspace alias", () => {
+		const sessions = path.join(DATA_DIR, ".hosted-sessions");
+		fs.mkdirSync(sessions);
+		const alias = path.join(DATA_DIR, "alias");
+		fs.symlinkSync(sessions, alias, "dir");
+		for (const dir of [sessions, alias]) {
+			assert.throws(() => as(U1, () => fsShared.resolveSourcePath(path.join(dir, "sessions.sqlite"))), /protected location/i);
+		}
+	});
 	it("u1 can read their own record but cannot read u2's, by exact path", () => {
 		const mine = seed("u1/notes.md");
 		const theirs = seed("u2/secret-exports.md");

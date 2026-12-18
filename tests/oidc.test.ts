@@ -190,6 +190,8 @@ describe("the login-transaction cookie", () => {
 		assert.equal(safeReturnTo(""), "/");
 		assert.equal(safeReturnTo("https://evil.example"), "/");
 		assert.equal(safeReturnTo("//evil.example/x"), "/");
+		assert.equal(safeReturnTo("/chat/..//other.example/"), "/");
+		assert.equal(safeReturnTo("/chat/one?mode=practice#reply"), "/chat/one?mode=practice#reply");
 		assert.equal(safeReturnTo("/\\evil.example"), "/");
 		// Dot-segments are normalized by the URL parser and stay same-origin: safe.
 		assert.equal(safeReturnTo("/chat/../../etc"), "/etc");

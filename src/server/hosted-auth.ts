@@ -24,7 +24,7 @@
  * the operator lists the public name in LH_ALLOWED_HOSTS.
  */
 
-import { endHostedSession, startHostedSession } from "./hosted-sessions.ts";
+import { endHostedSession, SESSION_MAX_SECONDS, startHostedSession } from "./hosted-sessions.ts";
 import type { HostedConfig } from "./hosted-config.ts";
 import { hostedConfig } from "./hosted-config.ts";
 import { subscriptionRequestOrigin } from "./desktop-access.ts";
@@ -164,15 +164,16 @@ export async function hostedAuthCallback(request: Request): Promise<Response> {
 	}
 	if (!claims) return providerError("the issued id_token was rejected");
 
-	// A renewable cookie is a browser-session handle, never an ID or refresh token.
-	// The server enforces the grant lifetime; no cookie updates race a later logout.
+	// Never renew the browser cookie on a background request. Its hard
+	// expiry matches the server cap; provider and idle limits can end it earlier.
 	const maxAgeSeconds = Math.max(0, Math.floor(claims.exp - Date.now() / 1000));
 	if (maxAgeSeconds === 0) return providerError("the issued id_token is already expired");
 	let handle: string | undefined;
-	try { handle = startHostedSession(config, tokens as Record<string, unknown>, claims, idToken, transaction.nonce); }
-	catch { return new Response("Sign-in is temporarily unavailable. Try again shortly.", { status: 503, headers: NO_STORE }); }
-	endHostedSession(config, readCookie(request, config.cookieName));
-	const session = `${config.cookieName}=${handle ?? idToken}; ${handle ? "" : `Max-Age=${maxAgeSeconds}; `}Path=/; HttpOnly; SameSite=Lax${config.cookieSecure ? "; Secure" : ""}`;
+	try {
+		handle = startHostedSession(config, tokens as Record<string, unknown>, claims, idToken, transaction.nonce);
+		endHostedSession(config, readCookie(request, config.cookieName));
+	} catch { return new Response("Sign-in is temporarily unavailable. Try again shortly.", { status: 503, headers: NO_STORE }); }
+	const session = `${config.cookieName}=${handle ?? idToken}; Path=/; ${cookieAttributes(config.cookieSecure, handle ? SESSION_MAX_SECONDS : maxAgeSeconds)}`;
 	return redirect(returnTo, 303, { "Set-Cookie": [session, cleared(TRANSACTION_COOKIE, config.cookieSecure)] });
 }
 
@@ -182,7 +183,9 @@ export async function hostedAuthLogout(request: Request): Promise<Response> {
 	const config = hostedConfig();
 	if (!config) return new Response("Hosted mode is not enabled.", { status: 404 });
 	const origin = subscriptionRequestOrigin(request);
-	const idToken = endHostedSession(config, readCookie(request, config.cookieName));
+	let idToken: string | undefined;
+	try { idToken = endHostedSession(config, readCookie(request, config.cookieName)); }
+	catch { return new Response("Could not finish signing out. Please retry.", { status: 503, headers: NO_STORE }); }
 	const cookies = [cleared(config.cookieName, config.cookieSecure), cleared(TRANSACTION_COOKIE, config.cookieSecure)];
 	let endSession: string | undefined;
 	if (origin) {

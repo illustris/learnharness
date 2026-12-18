@@ -55,7 +55,7 @@ import { useOptionalInteractionLayers } from "./interaction-layers";
 import { isInteractionScopeEligible } from "./plugin-input-focus";
 import { JobsContext, SavedDispatchReturnsContext, savedDispatchReturns } from "@/components/jobs-context";
 import { StatsBar } from "@/components/stats-bar";
-import { useNotifyHub, useServerEvent, useServerResync } from "@/components/server-events";
+import { useNotifyHub, useServerEvent, useServerResync, useUnsavedWork } from "@/components/server-events";
 import {
 	isProviderKeyRefusal,
 	importedPluginProblem,
@@ -116,7 +116,7 @@ import { GraphContextCard, type GraphContextData } from "@/components/graph-cont
 import { TopBar } from "@/components/top-bar";
 import { PluginSessionTopBarActions } from "@/components/plugin-chrome";
 import { usePluginShortcutPage } from "@/components/plugin-shortcuts";
-import { createPluginSessionActionContext, type PluginPageActionContext, type PluginSessionViewInput } from "@/src/core";
+import { CONFIDENCE_STOPS, DEFAULT_CONFIDENCE_INDEX, createPluginSessionActionContext, type PluginPageActionContext, type PluginSessionViewInput } from "@/src/core";
 import type { SessionInputViewReader, SessionViewTargets, NativeQuestionViewState, ViewReaderRef } from "./session-view-readers";
 import type { DispatchJobStatus, Phase3, QuestionAnswerData, QuestionFormDraft, TurnUsage, SessionPricing } from "@/src/core";
 import { isSubagentSteer, newestLearnerTurnFrom } from "./transcript-rows";
@@ -1900,6 +1900,30 @@ export function Chat({
 		if (current && current.type !== "text" && expected && occurrence && pluginQuestionOccurrenceKey(expected) === pluginQuestionOccurrenceKey(occurrence)) return current;
 		return { type: "unavailable", ...(expected ? { occurrence: expected } : {}), expanded: false, revealed: false };
 	};
+	useUnsavedWork(() => {
+		if (textRef.current || readingThinkingRef.current || openingDraftRef.current || recording.active || renaming || citationEdit ||
+			submissionRunner.occupied || status === "submitted" || sideThread.hasDraft() || pendingTextInput || pendingThinkingInput) return true;
+		if (pending && questionDraft(pending.key)?.form) return true;
+		const input = inputViewReader.current?.();
+		if (!input || input.type === "unavailable") return !!(pluginOwnsDock || activeProblem?.pluginProblem || workingRef.current);
+		if (input.type === "answer") {
+			const { draft, question, type, sessionId, sessionKind, channels, surfaceTarget } = input;
+			return !!(draft.text || draft.thinking || draft.readingThinking || draft.values.length || draft.dontKnow || draft.otherSelected || draft.other ||
+				(draft.confidence !== undefined && draft.confidence !== CONFIDENCE_STOPS[DEFAULT_CONFIDENCE_INDEX]) ||
+				(!importedDock && pluginManager?.hasPendingSubmissionInput({ question, type, sessionId, sessionKind, channels, surfaceTarget })));
+		}
+		if (input.type === "thinking") return !!input.draft.thinking;
+		if (input.type === "plugin-question-answer") {
+			const target = pluginQuestionTarget();
+			return !!(input.draft.thinking || input.draft.readingThinking || input.draft.answer.status !== "empty" ||
+				(target && pluginManager?.hasPendingSubmissionInput(target)));
+		}
+		if (input.type === "plugin-problem-submission") {
+			const target = pluginProblemTarget();
+			return !!(input.draft.thinking || input.draft.submission.status !== "empty" || (target && pluginManager?.hasPendingSubmissionInput(target)));
+		}
+		return false;
+	});
 	const actionContext = () => surfaceTarget ? createPluginSessionActionContext({ placement: "top-bar", surface: "session", sessionId: chatId, kind: kind === "practice" ? "practice" : "teaching", surfaceTarget }, () => {
 		if (!submissionMounted.current || submissionLive.current.surfaceTarget !== surfaceTarget) throw new Error("This session view is no longer active.");
 		return {

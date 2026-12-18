@@ -47,6 +47,10 @@ export function usersDir(): string {
 	return path.join(/* turbopackIgnore: true */ DATA_ROOT, "users");
 }
 
+export function hostedSessionsDir(): string {
+	return path.join(/* turbopackIgnore: true */ DATA_ROOT, ".hosted-sessions");
+}
+
 /**
  * Every per-user path, resolved for the current scope.
  *

@@ -347,6 +347,7 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 	const expand = useCallback(() => changeMode("panel"), [changeMode]);
 	const float = useCallback(() => changeMode("popover"), [changeMode]);
 	return { state, getState, threads, open, close, restorePanel, restoreFloating, leave, ask, stop, draftFor, saveDraft, currentSegmentId: sideSegmentId(messages),
+		hasDraft: () => !!stateRef.current?.pendingPassage || !!stateRef.current?.failedQuestion || [...drafts.current.values()].some(Boolean),
 		expand, float,
 		hasHistory: (sourceMessageId: string) => {
 			const segmentId = sideSegmentId(messages, sourceMessageId);

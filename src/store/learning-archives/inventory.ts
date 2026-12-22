@@ -9,13 +9,17 @@ import {bound,digest,entries,limits,MiB,privatePath,stage,utf8,valid,type Staged
 
 export interface Inventory {records:StagedRecord[]; receipts?:string; hash:string}
 export async function readLive(key:LocalKey,maximum:number=limits.record) {
-	const file=await resolveTarget(key),stat=await inspect(file);
+	return readPrivateFile(await resolveTarget(key),maximum);
+}
+export async function readPrivateFile(file:string,maximum:number,ownerOnly=false) {
+	const stat=await inspect(file);
 	if(!stat) return;
 	bound(stat.size,maximum);
 	const handle=await open(file,constants.O_RDONLY | (constants.O_NOFOLLOW??0));
 	try {
 		const actual=await handle.stat();
 		valid(actual.isFile() && actual.nlink===1 && actual.ino===stat.ino && actual.size===stat.size);
+		if(ownerOnly&&process.platform!=='win32')valid((actual.mode&0o077)===0);
 		const bytes=Buffer.alloc(stat.size);
 		let offset=0;
 		while(offset<bytes.length) {

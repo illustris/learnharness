@@ -6,7 +6,8 @@ import {owner} from '../../store/learning-archives/paths.ts';
 import {releaseArchiveHold} from './holds.ts';
 
 export const chunkSize=4*MiB;
-export async function bodyBytes(request:Request,maximum=chunkSize) {
+export async function bodyBytes(request:Request|Response,maximum=chunkSize) {
+	const signal='signal' in request?request.signal:undefined;
 	const length=request.headers.get('content-length');
 	if(length!==null) {
 		if(!/^\d+$/.test(length))throw new ArchiveError(400,'invalid_body','Invalid content length.');
@@ -14,20 +15,24 @@ export async function bodyBytes(request:Request,maximum=chunkSize) {
 	}
 	const reader=request.body?.getReader();
 	if(!reader)throw new ArchiveError(400,'invalid_body','Missing request body.');
+	const abort=()=>void reader.cancel().catch(()=>{});
+	signal?.addEventListener('abort',abort,{once:true});
 	let size=0;
 	const bytes:Buffer[]=[];
 	try {
+		signal?.throwIfAborted();
 		for(;;) {
 			const {value,done}=await reader.read();if(done)break;
 			bound(size+=value.byteLength,maximum);
 			bytes.push(Buffer.from(value));
 		}
 	} catch(e) {await reader.cancel().catch(()=>{});throw e;}
-	finally {reader.releaseLock();}
+	finally {signal?.removeEventListener('abort',abort);reader.releaseLock();}
+	signal?.throwIfAborted();
 	if(length!==null&&size!==Number(length)) throw new ArchiveError(400,'invalid_body','Incomplete request body.');
 	return Buffer.concat(bytes,size);
 }
-export async function jsonBody(request:Request) {
+export async function jsonBody(request:Request|Response) {
 	try {return strictJson(utf8(await bodyBytes(request)));}
 	catch(e) {
 		if(e instanceof ArchiveError && e.status===413)throw e;

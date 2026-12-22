@@ -7,6 +7,7 @@ import { digest } from "../../store/learning-archives/records.ts";
 import type { GraphContext } from "./graph-context.ts";
 import { mappingKey, type Mapping } from "./receipts.ts";
 import { choice } from "./selection.ts";
+import { sliceGraph } from "./closure.ts";
 
 // A selected-session projection can strip aliases and points even on the
 // defining row. Neither is part of the proposition's incarnation.
@@ -111,6 +112,14 @@ export function mergeEvidence(ctx: GraphContext): Pick<ArchiveGraph, "nodes" | "
 	const targets = definitions(local.nodes);
 	const linked = new Set(ctx.links.map(link => link.id));
 	const seenNodes = new Set(nodes.map(nodeEvidence));
+	const seenChains = new Set<string>();
+	if (ctx.syncChatId) {
+		// A round trip trims other chats' provenance and mixed aliases. It
+		// doesn't make a second assertion about the selected passage.
+		const { graph } = sliceGraph(local, new Set([ctx.syncChatId]), new Set(), []);
+		for (const row of graph.nodes) seenNodes.add(nodeEvidence(row));
+		for (const row of graph.chains) seenChains.add(chainEvidence(row, argument(row)));
+	}
 	for (const row of incoming.nodes) {
 		const id = ctx.nodes.get(row.id)!;
 		if (deleted.has(row.id)) continue;
@@ -140,7 +149,6 @@ export function mergeEvidence(ctx: GraphContext): Pick<ArchiveGraph, "nodes" | "
 	}
 
 	const byArgument = new Map<string, string>();
-	const seenChains = new Set<string>();
 	for (const row of chains) {
 		const key = argument(row);
 		if (!byArgument.has(key)) byArgument.set(key, row.id);

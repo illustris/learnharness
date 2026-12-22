@@ -16,14 +16,17 @@ export async function register() {
 		if (!await recoverArchiveOwners()) return;
 		const { initializeModelCatalog } = await import("./src/server/remote-model-catalog.ts");
 		initializeModelCatalog();
+		const { initializeSessionSync } = await import('./src/server/session-sync/runner.ts');
 		if (process.env.LH_OIDC_ISSUER !== undefined) {
 			const { recoverAllUsers } = await import("./src/server/jobs.ts");
 			try { recoverAllUsers(); }
 			catch (error) { console.error("[jobs] boot recovery failed; it will retry on each user's next visit:", error); }
+			await initializeSessionSync();
 			return;
 		}
 		const { initializePlugins } = await import("./src/server/plugins.ts");
 		try { await initializePlugins(); }
 		catch (error) { console.error("[plugins] Initialization failed; plugin management will report the error:", error); }
+		await initializeSessionSync();
 	}
 }

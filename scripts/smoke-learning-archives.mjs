@@ -28,6 +28,7 @@ const id = `chat_${randomUUID()}`;
 const title = 'Counting pairs';
 const date = '2026-01-01T00:00:00.000Z';
 const section = '[data-testid="learning-data"]';
+const sync = '[data-testid="session-sync"]';
 const action = `${section} button[aria-label="Action for ${title}"]`;
 const desktop = { width: 1280, height: 900 };
 let interrupt;
@@ -46,11 +47,11 @@ function seed(dir, hosted) {
 	const save = chat => fs.writeFileSync(path.join(dir, `${chat.id}.json`), JSON.stringify(chat));
 	const base = { id, title, createdAt: date, updatedAt: date };
 	const prompt = { id: 'prompt', role: 'user', timestamp: 1, content: 'Show two pairs.' };
+	save({ ...base, id: `chat_${randomUUID()}`, title: 'Not selected', messages: [prompt] });
 	if (hosted) {
 		save({ ...base, messages: [{ ...prompt, content: 'Keep my original lesson.' }] });
 		return;
 	}
-	save({ ...base, id: `chat_${randomUUID()}`, title: 'Not selected', messages: [prompt] });
 	const canvas = createCanvas(160, 80);
 	const ctx = canvas.getContext('2d');
 	ctx.fillStyle = '#147b80';
@@ -160,6 +161,7 @@ async function run(hosted, exercise) {
 	const origin = await listen(probe);
 	await new Promise(resolve => probe.close(resolve));
 	let oidc, server, browser;
+	let diagnostics = true;
 	try {
 		if (hosted) oidc = await provider(origin);
 		const env = { PATH: process.env.PATH, HOME: home, TMPDIR: home, LH_DATA_DIR: data, LH_AUTH_FILE: auth, NODE_ENV: 'development', NEXT_TELEMETRY_DISABLED: '1', NEXT_FONT_GOOGLE_MOCKED_RESPONSES: mockFonts(home), ...oidc?.env };
@@ -178,7 +180,10 @@ async function run(hosted, exercise) {
 		page.setDefaultTimeout(90000);
 		interrupt = () => { void page.close().catch(() => {}); };
 		assert.ok(!failed);
-		page.on('pageerror', error => { failed = true; console.error('Browser error:', error.name, error.stack?.split('\n').slice(1, 3).map(line => line.replace(/\?.*/, ''))); });
+		page.on('pageerror', error => {
+			failed = true;
+			if (diagnostics) console.error('Browser error:', error.name, error.stack?.split('\n').slice(1, 3).map(line => line.replace(/\?.*/, '')));
+		});
 		page.on('response', r => {
 			const pathname = new URL(r.url()).pathname;
 			if (r.status() >= 400 && pathname.startsWith('/api/learning-archives') && stage !== 'hosted origin refusal') console.error('Archive request failed:', r.request().method(), r.status());
@@ -189,7 +194,7 @@ async function run(hosted, exercise) {
 			const local = url.origin === origin || url.origin === oidc?.issuer || url.protocol === 'data:';
 			if (!local || /^\/api\/chat(?:\/|$)|\/(archive-resume|suggest|extract)$/.test(url.pathname)) {
 				failed = true;
-				console.error('Blocked request:', url.protocol, url.hostname, request.resourceType());
+				if (diagnostics) console.error('Blocked request:', url.protocol, url.hostname, request.resourceType());
 				return request.abort();
 			}
 			return request.continue();
@@ -207,12 +212,16 @@ async function run(hosted, exercise) {
 		}
 		await page.waitForSelector('[data-testid="session-row"]');
 		await settings(page);
+		// A failed issue or dismissal may leave a live credential visible.
+		diagnostics = false;
+		await sessionSync(page, hosted);
+		diagnostics = true;
 		const result = await exercise(page, chats);
 		assert.ok(!failed);
 		return result;
 	} catch (error) {
 		const page = (await browser?.pages())?.at(-1);
-		if (page) {
+		if (page && diagnostics) {
 			const file = path.join(evidence, `${name}-failure.png`);
 			await page.screenshot({path:file}).catch(()=>{});
 			console.error('Browser state:', file, error.name);
@@ -261,6 +270,93 @@ async function capture(page, selector, name) {
 	await page.setViewport(desktop);
 }
 
+async function selectSession(page, container, search) {
+	const checkbox = `${container} input[type=checkbox]`;
+	await page.waitForFunction(sel => document.querySelectorAll(sel).length === 2, {}, checkbox);
+	await page.type(search, title);
+	await page.waitForFunction(sel => document.querySelectorAll(sel).length === 1, {}, checkbox);
+	const input = await page.waitForSelector(checkbox);
+	await input.focus();
+	await page.keyboard.press('Space');
+	await page.waitForFunction(el => el.checked, {}, input);
+}
+
+async function sessionSync(page, hosted) {
+	stage = 'session sync disclosure';
+	const button = label => `${sync} ::-p-aria(${label})`;
+	const toggle = control('Session sync');
+	assert.equal(await page.$eval(toggle, el => el.getAttribute('aria-expanded')), 'false');
+	await page.locator(toggle).click();
+	await page.waitForSelector(button('Connect'), { visible: true });
+	assert.equal(await page.$eval(toggle, el => el.getAttribute('aria-expanded')), 'true');
+	if (hosted) {
+		await hostGrant(page, button);
+	} else {
+		assert.equal(await page.$(button('Create token')), null);
+		await capture(page, button('Connect'), 'sync-connect');
+	}
+	await page.locator(toggle).click();
+	await page.waitForSelector(button('Connect'), { hidden: true });
+}
+
+async function hostGrant(page, button) {
+	const noToken = async () => assert.ok(await page.evaluate(() => {
+		const pattern = /lhs1_[\w-]{43}/;
+		return !pattern.test(document.documentElement.outerHTML) &&
+			[...document.querySelectorAll('input,textarea')].every(el => !pattern.test(el.value));
+	}));
+	const actionPeers = async (label, method = 'POST') => {
+		const [response] = await Promise.all([
+			page.waitForResponse(r => r.request().method() === method && new URL(r.url()).pathname === '/api/session-sync/peers'),
+			page.locator(button(label)).click(),
+		]);
+		assert.ok(response.ok());
+		const body = await response.text();
+		assert.ok(!body.includes('lhs1_'));
+		const status = JSON.parse(body);
+		assert.ok(!Object.hasOwn(status, 'token'));
+		return status.peers;
+	};
+	stage = 'session sync disposable grant';
+	await page.locator(`${sync} input[aria-label="Link name"]`).fill('Smoke connector');
+	await page.locator(button('Create token')).click();
+	const field = `${sync} input[aria-label="New sync token"]`;
+	const token = await page.waitForSelector(field, { visible: true });
+	assert.ok(await token.evaluate(el => el.readOnly && /^lhs1_[\w-]{43}$/.test(el.value)));
+	await page.locator(button('Dismiss token')).click();
+	await page.waitForSelector(field, { hidden: true });
+	await noToken();
+
+	stage = 'session sync keyboard offer';
+	await selectSession(page, sync, button('Search sessions to share'));
+	const offer = await page.waitForSelector(button('Offer selected'), { visible: true });
+	await page.waitForFunction(el => !el.disabled, {}, offer);
+	await offer.focus();
+	await page.keyboard.press('Enter');
+	await page.waitForSelector(button('Withdraw'), { visible: true });
+	stage = 'session sync refreshed pending offer';
+	const peers = await actionPeers('Refresh', 'GET');
+	assert.equal(peers.length, 1);
+	const { shares } = peers[0];
+	assert.equal(shares.length, 1);
+	assert.equal(shares[0].chatId, id);
+	assert.equal(shares[0].state, 'offered');
+	await page.waitForFunction((sel, text) => {
+		const content = document.querySelector(sel).innerText;
+		return content.includes(text) && content.includes('Pending');
+	}, {}, sync, title);
+	await noToken();
+	await capture(page, button('Withdraw'), 'sync-pending');
+
+	stage = 'session sync withdrawal and revocation';
+	const [withdrawn] = await actionPeers('Withdraw');
+	assert.ok(!withdrawn.shares.some(share => share.state === 'offered'));
+	await page.waitForSelector(button('Withdraw'), { hidden: true });
+	assert.equal((await actionPeers('Revoke token')).length, 0);
+	await page.waitForSelector(button('Revoke token'), { hidden: true });
+	await noToken();
+}
+
 async function download(page) {
 	stage = 'keyboard session selection';
 	const client = await page.createCDPSession();
@@ -270,12 +366,7 @@ async function download(page) {
 	await click(page, 'Select all');
 	await click(page, 'Clear selection');
 	assert.equal(await page.$$eval(`${section} input[type=checkbox]:checked`, nodes => nodes.length), 0);
-	await page.type(`${section} input[type=search]`, title);
-	await page.waitForFunction(sel => document.querySelectorAll(sel).length === 1, {}, `${section} input[type=checkbox]`);
-	const input = await page.waitForSelector(`${section} input[type=checkbox]`);
-	await input.focus();
-	await page.keyboard.press('Space');
-	await page.waitForFunction(el => el.checked, {}, input);
+	await selectSession(page, section, `${section} input[type=search]`);
 	await capture(page, `${section} input[type=checkbox]:checked`, 'selection');
 	stage = 'export review';
 	await click(page, 'Review export');
@@ -297,6 +388,8 @@ async function transfer(page, dir, file) {
 	const original = path.join(dir, `${id}.json`);
 	const before = fs.readFileSync(original);
 	const files = () => fs.readdirSync(dir).filter(file => file.endsWith('.json')).sort();
+	const initial = files();
+	assert.equal(initial.length, 2);
 	const upload = async () => {
 		const picker = await page.waitForSelector('[data-testid="archive-file"]');
 		await picker.uploadFile(file);
@@ -308,7 +401,7 @@ async function transfer(page, dir, file) {
 	await click(page, 'Cancel upload');
 	assert.ok((await cancelled).ok());
 	await page.waitForSelector(action, { hidden: true });
-	assert.deepEqual(files(), [`${id}.json`]);
+	assert.deepEqual(files(), initial);
 	stage = 'fork conflict';
 	await upload();
 	assert.equal(await page.$eval(action, el => el.firstElementChild.textContent), 'Skip');
@@ -325,8 +418,8 @@ async function transfer(page, dir, file) {
 	stage = 'apply reviewed fork';
 	await apply();
 	const after = files();
-	assert.equal(after.length, 2);
-	const fork = after.find(file => file !== `${id}.json`).slice(0, -5);
+	assert.equal(after.length, initial.length + 1);
+	const fork = after.find(file => !initial.includes(file)).slice(0, -5);
 	const imported = path.join(dir, `${fork}.json`);
 	const stored = fs.readFileSync(imported);
 	assert.ok(JSON.parse(stored).archive.holdId);

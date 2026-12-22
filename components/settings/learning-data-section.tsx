@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import type { ArchiveReport, ChatListItem, ExportReview, ImportOptions, ImportResult, ImportReview } from "@/src/core";
 import { SettingsGroup, SettingsRow } from "./controls.tsx";
 import { ArchiveReview } from "./archive-review.tsx";
+import { SessionPicker } from "./session-picker.tsx";
+import { SessionSync } from "./session-sync.tsx";
 
 const api = "/api/learning-archives";
 const button = "rounded-sm border border-border px-3 py-1.5 text-xs font-ui hover:bg-muted disabled:opacity-50 disabled:cursor-not-allowed";
@@ -35,7 +37,6 @@ function Report({ report }: { report: Pick<ArchiveReport, "counts" | "warnings">
 export function LearningDataSection() {
 	const [scope, setScope] = useState<"workspace" | "sessions">("workspace");
 	const [chats, setChats] = useState<ChatListItem[]>([]);
-	const [query, setQuery] = useState("");
 	const [selected, setSelected] = useState(new Set<string>());
 	const [download, setDownload] = useState<ExportReview>();
 	const [upload, setUpload] = useState<string>();
@@ -162,14 +163,7 @@ export function LearningDataSection() {
 				<input type="radio" name="archive-scope" checked={scope===value} disabled={locked} onChange={()=>selectScope(value)}/>{value==="workspace"?"Whole workspace":"Sessions"}
 			</label>)}</div>
 		</SettingsRow>
-		{scope==="sessions" && <fieldset disabled={locked} className="space-y-2">
-			<input type="search" placeholder="Search sessions" aria-label="Search sessions" value={query} onChange={e=>setQuery(e.target.value)} className="w-full rounded-sm border border-border bg-background p-2 text-xs"/>
-			<div className="flex flex-wrap items-center gap-2 text-xs"><button className={button} onClick={()=>choose(new Set(chats.map(c=>c.id)))}>Select all</button><button className={button} onClick={()=>choose(new Set())}>Clear selection</button>{selected.size} selected</div>
-			<div className="max-h-52 overflow-y-auto">{chats.filter(c=>c.title.toLowerCase().includes(query.toLowerCase())).map(chat=><label key={chat.id} className="flex items-center gap-2 py-1 text-xs">
-				<input type="checkbox" checked={selected.has(chat.id)} onChange={e=>{const next=new Set(selected);if(e.target.checked)next.add(chat.id);else next.delete(chat.id);choose(next);}}/>
-				<span className="min-w-0 flex-1 break-words">{chat.title}</span><span className="text-muted-foreground">{chat.kind??"teach"}</span>
-			</label>)}</div>
-		</fieldset>}
+		{scope === "sessions" && <SessionPicker chats={chats} selected={selected} choose={choose} disabled={locked} allowSelectAll label="Search sessions" />}
 		<div><button className={button} onClick={reviewExport} disabled={locked||(scope==="sessions"&&!selected.size)}>Review export</button></div>
 		{download && <><Report report={download}/><div><button className={primary} onClick={saveArchive} disabled={locked}>Download archive</button></div></>}
 		<div className="mt-2 border-t border-border pt-3">
@@ -191,5 +185,6 @@ export function LearningDataSection() {
 			{result.sessionIds.map(id=><a key={id} className="block break-all underline" href={`/chat/${id}`}>Open {id}</a>)}
 			{!!result.uncovered.length && <><p>Extraction runs inference for {result.uncovered.length} teaching sessions and may incur charges.</p><button className={button} disabled={locked||extracted} onClick={()=>extract(result.uncovered)}>Extract uncovered teaching messages</button></>}
 		</div>}
+		<SessionSync />
 	</SettingsGroup>;
 }

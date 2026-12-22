@@ -1,6 +1,6 @@
 import {readdir,rm} from 'node:fs/promises';
 import {usersDir} from '../../../config.ts';
-import {runAs} from '../../core/user-context.ts';
+import {LOCAL_USER,runAs} from '../../core/user-context.ts';
 import {blockWorkspace,workspaceBlocked,workspaceOwner,WorkspaceError,withArchiveCut} from '../../core/workspace-use.ts';
 import {archiveDir,inspect} from '../../store/learning-archives/paths.ts';
 import {fileId,privatePath} from '../../store/learning-archives/records.ts';
@@ -25,16 +25,16 @@ export async function ensureRecovered() {
 	await pending;
 	if(workspaceBlocked())throw new WorkspaceError(503,'archive_recovery_required','This workspace needs archive recovery.');
 }
-export async function recoverArchiveOwners() {
-	if(process.env.LH_OIDC_ISSUER===undefined) {
-		await ensureRecovered().catch(()=>{});
-		return !workspaceBlocked();
-	}
+export async function forEachWorkspace(visit:()=>Promise<void>):Promise<void> {
+	if(process.env.LH_OIDC_ISSUER===undefined)return runAs(LOCAL_USER,visit);
 	const root=usersDir();
-	if(!await inspect(root,true))return true;
+	if(!await inspect(root,true))return;
 	for(const entry of await readdir(root,{withFileTypes:true})) {
 		if(!entry.isDirectory()||!fileId.test(entry.name))continue;
-		await runAs({sub:entry.name},()=>ensureRecovered().catch(()=>{}));
+		await runAs({sub:entry.name},visit);
 	}
-	return true;
+}
+export async function recoverArchiveOwners() {
+	await forEachWorkspace(()=>ensureRecovered().catch(()=>{}));
+	return process.env.LH_OIDC_ISSUER!==undefined||!workspaceBlocked();
 }

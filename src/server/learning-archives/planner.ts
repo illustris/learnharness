@@ -3,7 +3,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {deriveView,getGraph} from '../../core/graph.ts';
 import {coverageOf} from '../../core/coverage.ts';
 import type {CoverageEntry} from '../../core/contracts/graph.ts';
-import type {ImportOptions,ImportResult,ImportReview,SessionBundle} from '../../core/learning-archives.ts';
+import type {ImportOptions,ImportResult,ImportReview,SessionBundle,SessionReceipt} from '../../core/learning-archives.ts';
 import {bundleIndex} from '../../store/learning-archives/bundles.ts';
 import {validateChat} from '../../store/learning-archives/chat.ts';
 import {portableJobs} from '../../store/learning-archives/jobs.ts';
@@ -25,6 +25,7 @@ import {hasFlashcards} from './flashcards.ts';
 import {modelPolicyHash,policyTrace,type ArchivePolicy} from './models.ts';
 
 export interface HistoryPolicy {
+	sync?:{base?:SessionReceipt};
 	portable(bundle:SessionBundle):SessionBundle;
 	validate(bundle:SessionBundle):void;
 	install(result:SessionBundle,previous?:SessionBundle):{bundle:SessionBundle;held:boolean};
@@ -55,10 +56,14 @@ export async function planImport(snapshot:PortableSnapshot,inventory:Inventory,o
 		const mode=options.mode??(canRestore&&!omit?'restore':'merge');
 		choice(mode==='merge'||(canRestore&&!omit&&!options.links?.length));
 		const reserved=new Set([...graphSources(dest),...local.chats.keys(),...local.orphans,...dstRefs.sources]);
-		const plan:SessionPlanning={local,incoming,options,receipt:origin,reserved,warnings,portable:history.portable};
+		const plan:SessionPlanning={local,incoming,options,receipt:origin,reserved,warnings,portable:history.portable,sync:history.sync};
 		const routes=await reserveSessions(plan);
 		const ctx:GraphContext={originId,mode,local:dest,incoming:graph,receipt:origin,warnings,links:options.links??[],reservedSources:reserved,
 			reservedNodes:new Set([...dstRefs.nodes,...dest.nodes.map(n=>n.id),...Object.keys(dest.positions?.positions??{})]),nodes:new Map(),sources:new Map(),messages:new Map()};
+		if(history.sync) {
+			valid(!full&&incoming.chats.size===1);
+			ctx.syncChatId=incoming.chats.keys().next().value;
+		}
 		for(const route of routes.values()) ctx.sources.set(route.id,route.fork??route.target);
 		const nodeIds=new Set(graph.nodes.map(n=>n.id));
 		for(const id of srcRefs.nodes) if(omit||!nodeIds.has(id)) {
@@ -82,9 +87,12 @@ export async function planImport(snapshot:PortableSnapshot,inventory:Inventory,o
 		}
 		// Excluding a branch can change citations in another. Reclassify after reserving missing owners.
 		const excluded=new Set<string>();
+		function keepGraph(row:ImportReview['sessions'][number]) {
+			return row.status==='identical'||(history.sync&&row.status==='destination-ahead'&&row.targetId===row.id);
+		}
 		for(const route of routes.values()) {
 			const {row}=await decide(route);
-			if(row.action==='skip' && (row.status!=='identical'||options.sessionActions?.[route.id]?.action==='skip')) {
+			if(row.action==='skip' && (!keepGraph(row)||options.sessionActions?.[route.id]?.action==='skip')) {
 				excluded.add(route.id);
 				ctx.sources.set(route.id,unbound(ctx,'source',route.id,true));
 			}
@@ -92,10 +100,10 @@ export async function planImport(snapshot:PortableSnapshot,inventory:Inventory,o
 		for(const route of routes.values()) {
 			const decision=await decide(route),{row,original,result,source}=decision;
 			sessions.push(row);
-			if(!result && (row.status!=='identical'||excluded.has(route.id))) continue;
+			if(!result && (!keepGraph(row)||excluded.has(route.id))) continue;
 			selected.add(route.id);
 			for(const id of srcRefs.refs.get(route.id)!.nodes)required.add(id);
-			const target=result??source;
+			const target=result??(history.sync&&decision.local?decision.local:source);
 			const mapped=omit?[]:mapCoverage(rows.get(route.id)??[],original.chat,target.chat);
 			coverage.push(...mapped);
 			if(!result) continue;

@@ -3,6 +3,7 @@ import type {ArchiveGraph} from '../../store/learning-archives/graph.ts';
 import type {OriginReceipt} from './receipts.ts';
 
 export interface GraphContext {
+	syncChatId?:string;
 	incoming:ArchiveGraph;
 	local:ArchiveGraph;
 	originId:string;

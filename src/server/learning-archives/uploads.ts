@@ -37,22 +37,26 @@ export function accessUpload(request:Request,id:string) {
 		return writing(op,async()=>{
 			const offset=new URL(request.url).searchParams.get('offset');
 			choice(offset!==null && /^(0|[1-9]\d*)$/.test(offset) && request.headers.get('content-type')==='application/octet-stream');
-			if(Number(offset)!==op.offset||op.offset===op.size)throw new ArchiveError(409,'upload_offset','Resume from the expected byte offset.',{nextOffset:op.offset,expectedOffset:op.offset});
-			const size=Math.min(chunkSize,op.size-op.offset);
-			const bytes=await bodyBytes(request,size);
-			choice(bytes.length===size&&!op.cancelled);
-			const fd=await open(op.file,op.offset?'r+':'w',0o600);
-			try {
-				await fd.truncate(op.offset);
-				let written=0;
-				while(written<size) {
-					const n=await fd.write(bytes,written,size-written,op.offset+written);
-					if(!n.bytesWritten)throw new ArchiveError(507,'storage_full','Insufficient upload space.');
-					written+=n.bytesWritten;
-				}
-				op.offset+=written;
-			} finally {await fd.close();}
-			return Response.json({nextOffset:op.offset});
+			return Response.json({nextOffset:await appendUploadChunk(request,op,Number(offset))});
 		});
 	});
+}
+
+export async function appendUploadChunk(request:Request,op:Upload,offset:number):Promise<number> {
+	if(offset!==op.offset||op.offset===op.size)throw new ArchiveError(409,'upload_offset','Resume from the expected byte offset.',{nextOffset:op.offset,expectedOffset:op.offset});
+	const size=Math.min(chunkSize,op.size-op.offset);
+	const bytes=await bodyBytes(request,size);
+	choice(bytes.length===size&&!op.cancelled);
+	const fd=await open(op.file,op.offset?'r+':'w',0o600);
+	try {
+		await fd.truncate(op.offset);
+		let written=0;
+		while(written<size) {
+			const n=await fd.write(bytes,written,size-written,op.offset+written);
+			if(!n.bytesWritten)throw new ArchiveError(507,'storage_full','Insufficient upload space.');
+			written+=n.bytesWritten;
+		}
+		op.offset+=written;
+	} finally {await fd.close();}
+	return op.offset;
 }

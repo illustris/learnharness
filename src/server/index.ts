@@ -91,3 +91,5 @@ export { resumeRequest } from './learning-archives/http.ts';
 export {exportPreview,exportDownload} from './learning-archives/download.ts';
 export {startUpload,accessUpload} from './learning-archives/uploads.ts';
 export {reviewUpload,applyUpload,suggestUpload} from './learning-archives/review.ts';
+export {sessionSyncExchange} from './session-sync/http.ts';
+export {sessionSyncPeers} from './session-sync/controls.ts';

@@ -21,7 +21,7 @@ import {choice} from './selection.ts';
 import {archiveAuditor,suggestLinks} from './suggest.ts';
 import {captureWorkspace,commitPlan} from './workspace.ts';
 
-async function archiveHash(file:string) {
+export async function archiveHash(file:string) {
 	const hash=createHash('sha256');
 	for await(const bytes of createReadStream(file))hash.update(bytes);
 	return hash.digest('hex');

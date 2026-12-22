@@ -2,13 +2,10 @@ import {randomUUID} from 'node:crypto';
 import {createReadStream} from 'node:fs';
 import {stat} from 'node:fs/promises';
 import {Readable} from 'node:stream';
-import {withArchiveCut} from '../../core/workspace-use.ts';
-import {writeFileAtomicSync} from '../../store/atomic-write.ts';
+import {installOrigin,readOrigin} from './origin.ts';
 import {heavy} from '../../store/learning-archives/capacity.ts';
-import {readLive} from '../../store/learning-archives/inventory.ts';
-import {object,strictJson} from '../../store/learning-archives/json.ts';
-import {resolveTarget} from '../../store/learning-archives/paths.ts';
-import {ArchiveError,privatePath,utf8,uuid,valid} from '../../store/learning-archives/records.ts';
+import {object} from '../../store/learning-archives/json.ts';
+import {ArchiveError,privatePath} from '../../store/learning-archives/records.ts';
 import {writeArchive} from './codec.ts';
 import {prepareExport} from './export.ts';
 import {historyPolicy} from './history.ts';
@@ -33,13 +30,6 @@ export function exportPreview(request:Request) {
 		finally {op.busy=false;}
 	});
 }
-async function readOrigin() {
-	const bytes=await readLive({kind:'origin',id:''});
-	if(!bytes)return;
-	const record=strictJson(utf8(bytes));
-	valid(object(record)&&typeof record.originId==='string'&&uuid.test(record.originId));
-	return record.originId;
-}
 export function exportDownload(request:Request) {
 	return archiveResponse(request,async()=>{
 		const data=await jsonBody(request);
@@ -53,10 +43,7 @@ export function exportDownload(request:Request) {
 				const previous=await readOrigin(),originId=previous??randomUUID();
 				snapshot.manifest.originId=originId;
 				await writeArchive(snapshot,file,request.signal);
-				if(!previous)await withArchiveCut(async()=>{
-					valid(!await readOrigin());
-					writeFileAtomicSync(await resolveTarget({kind:'origin',id:''}),JSON.stringify({originId}),{mode:0o600});
-				});
+				if(!previous)await installOrigin(originId);
 			}));
 			const size=(await stat(file)).size;
 			const stream=createReadStream(file,{signal:request.signal});

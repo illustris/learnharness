@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {compareSession,type ImportOptions,type SessionBundle,type SessionReview} from '../../core/learning-archives.ts';
+import {compareSession,normalizedSession,type ImportOptions,type SessionBundle,type SessionReceipt,type SessionReview} from '../../core/learning-archives.ts';
 import type {BundleIndex} from '../../store/learning-archives/bundles.ts';
 import {markerJobIds} from '../../store/learning-archives/jobs.ts';
 import {chooseBranch,matchingBase,sessionHash,sessionReceipt} from './ancestry.ts';
@@ -12,6 +12,7 @@ export interface SessionRoute {
 	deleted:boolean;reserved:boolean;fork?:string;forkJobs?:Map<string,string>;
 }
 export interface SessionPlanning {
+	sync?:{base?:SessionReceipt};
 	local:BundleIndex;incoming:BundleIndex;receipt:OriginReceipt;options:ImportOptions;
 	reserved:Set<string>; warnings:string[];
 	portable:(bundle:SessionBundle)=>SessionBundle;
@@ -61,7 +62,13 @@ export async function classify(plan:SessionPlanning,route:SessionRoute,remap:(bu
 		return bundle;
 	}
 	const source=mapped(false);
-	const base=branch && local && matchingBase(local,source,branch.base)?branch.base:undefined;
+	const shared=plan.sync?.base;
+	if(plan.sync&&(target!==id||sessionHash(normalizedSession(original))!==sessionHash(normalizedSession(source))||
+		(shared&&(!local||!matchingBase(local,source,shared))))) {
+		return {original,source,local,row:{id,title:original.chat.title,targetId:target,status:'diverged',action:'skip',choices:['skip'],
+			reasons:['Session identity, references or accepted history changed.']}};
+	}
+	const base=shared??(branch && local && matchingBase(local,source,branch.base)?branch.base:undefined);
 	const comparison=compareSession(local,source,base,sessionHash);
 	const row:SessionReview={id,title:original.chat.title,targetId:target,status:comparison.status,reasons:[...comparison.reasons],action:'skip',choices:['skip']};
 	if(ties.length) {
@@ -77,7 +84,7 @@ export async function classify(plan:SessionPlanning,route:SessionRoute,remap:(bu
 		row.choices.push('create');row.action='create';
 	} else if(row.status==='fast-forward') {
 		row.choices.push('advance');
-		if(comparison.optIn) row.choices.push('fork');else row.action='advance';
+		if(comparison.optIn&&!shared) row.choices.push('fork');else row.action='advance';
 	} else if(row.status==='diverged') row.choices.push('fork');
 	const selected=plan.options.sessionActions?.[id];
 	if(selected) {

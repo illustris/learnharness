@@ -9,7 +9,8 @@ import { sessionClaims } from "./src/server/hosted-sessions.ts";
 /** THE REQUEST GATE. Two modes, decided per request:
  *
  *  HOSTED (LH_OIDC_ISSUER set) — every page and every /api route requires
- *  a verified session, except the three auth routes. The signed-in user is
+ *  a verified session, except the three auth routes and the token-only
+ *  session-sync POST. The signed-in user is
  *  handed to the handlers in x-lh-user* headers, which are STRIPPED from
  *  the incoming request first: only this gate can ever set them, so a
  *  handler may trust them. Identity replaces the Host allowlist (that was
@@ -52,7 +53,17 @@ async function hostedGate(request: NextRequest, config: HostedConfig): Promise<N
 	const path = request.nextUrl.pathname;
 	if (path in PUBLIC_PATHS) return NextResponse.next();
 	const refusal = apiRequestRefusal(request);
-	if (refusal) return NextResponse.json({ error: refusal }, { status: 403, headers: noStore });
+	const sync = path === "/api/session-sync" && request.method === "POST";
+	if (refusal) return NextResponse.json(sync ? { code: "forbidden", error: "This action is not allowed." } : { error: refusal }, { status: 403, headers: noStore });
+	if (sync) {
+		// Routing only. Grants live in the app process, not the proxy runtime.
+		const headers = new Headers(request.headers);
+		if (!/^Bearer lhs1_[A-Za-z0-9_-]{43}$/.test(headers.get("authorization") ?? "")) {
+			return NextResponse.json({ code: "unauthorized", error: "Invalid or revoked grant." }, { status: 401, headers: noStore });
+		}
+		for (const name of [...USER_HEADERS, "cookie", "x-lh-workspace"]) headers.delete(name);
+		return NextResponse.next({ request: { headers } });
+	}
 	let claims;
 	try {
 		claims = await sessionClaims(request, config);

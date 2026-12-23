@@ -110,6 +110,27 @@ test("an import fences a stale mount read immediately; network failure stays rea
 	assert.equal(model.inputBlocked(), true);
 });
 
+test("refresh adopts a synced transcript and hold together without continuing the imported turn", async () => {
+	const opening = newUserMessage("What changed?");
+	const messages = [opening, ...owed];
+	const requests: string[] = [];
+	const model = new SessionModel({ chatId: "fixture", initialMessages: [opening], fetch: async input => {
+		requests.push(String(input));
+		return Response.json({ ...released, messages, archiveHold: hold });
+	} });
+	assert.equal(model.inputBlocked(), false);
+	const record = await model.refreshRecord();
+	assert.ok(record);
+	const state = model.getState();
+	assert.deepEqual(state.canonicalMessages, messages);
+	assert.deepEqual(state.nativeMessages, messages);
+	assert.deepEqual(state.importedMessageIds, importedMessageIds);
+	assert.deepEqual(state.archiveHold, hold);
+	assert.equal(model.inputBlocked(), true);
+	await model.continueIfOwed(record.messages);
+	assert.equal(await model.send({ type: "text", text: "stale input" }), false);
+	assert.deepEqual(requests, [url]);
+});
 test("only the releasing tab continues once after canonical sync, even if record-changed beats the acknowledgement", async () => {
 	const ack = Promise.withResolvers<Response>();
 	const calls: string[] = [];

@@ -10,7 +10,7 @@ import {chunkSize,jsonBody} from '../learning-archives/http.ts';
 import {discard} from '../learning-archives/operations.ts';
 import {acknowledge,checkTransfer,freeze,receive,stageUpload,type Transfer} from './archive.ts';
 import {failure,requireSync} from './errors.ts';
-import {decimal,exchangeBody,fields,id} from './protocol.ts';
+import {decimal,exchangeBody,fields,id,watchReply,type WatchReply,type WatchRequest} from './protocol.ts';
 import {activity,localOrigin} from './state.ts';
 
 export function publicOrigin(input:string) {
@@ -20,7 +20,7 @@ export function publicOrigin(input:string) {
 	requireSync(!/(^|\.)localhost$/i.test(host)&&(!isIP(host)||isPublicAddress(host)),'forbidden');
 	return url.origin;
 }
-const remoteCodes=['archive_limit','invalid_archive','origin_mismatch','session_conflict','workspace_busy','preview_stale',
+const remoteCodes=['archive_limit','invalid_archive','origin_mismatch','session_conflict','sync_busy','workspace_busy','preview_stale',
 	'archive_capacity','archive_recovery_required','storage_full','upload_offset','not_found','forbidden','invalid_body'] as const;
 async function responseJson(response:Response) {
 	try {
@@ -28,28 +28,54 @@ async function responseJson(response:Response) {
 		return await jsonBody(response);
 	} finally {if(!response.bodyUsed)await response.body?.cancel();}
 }
-async function post(peer:Pick<Connector,'origin'|'token'>,body:BodyInit,signal:AbortSignal,headers:Record<string,string>={'content-type':'application/json'}) {
+async function post(peer:Pick<Connector,'origin'|'token'>,body:BodyInit,signal:AbortSignal,
+	headers:Record<string,string>={'content-type':'application/json'},watch=false) {
 	const url=new URL('/api/session-sync',publicOrigin(peer.origin));
 	const timeout=AbortSignal.any([signal,AbortSignal.timeout(60_000)]);
 	timeout.throwIfAborted();
 	const response=await safeFetch(url.href,{method:'POST',headers:{...headers,Authorization:'Bearer '+peer.token},body,
 		signal:timeout,redirect:'error',credentials:'omit',cache:'no-store'}).catch(()=>{throw failure('peer_unavailable');});
-	if(response.status===200||response.status===204)return response;
+	if(response.status===200||response.status===204||watch&&response.status===400)return response;
 	try {
 		if(response.status===401)throw failure('peer_unauthorized');
 		if(response.status===403)throw failure('forbidden');
-		const error=await responseJson(response);
-		if(object(error)) {
+		let error:unknown;
+		try {
+			error=await responseJson(response);
+			requireSync(object(error),'peer_unavailable');
 			fields(error,'code','error',...(error.code==='upload_offset'?['nextOffset']:[]));
-			const code=remoteCodes.find(c=>c===error.code);
-			if(code&&typeof error.error==='string'&&(failure(code).status===response.status||code==='workspace_busy'&&response.status===423))throw failure(code);
-		}
+		} catch(e) {if(!watch)throw e;throw failure('peer_unavailable');}
+		const remote=error.code,code=remoteCodes.find(c=>c===remote);
+		if(code&&typeof error.error==='string'&&(failure(code).status===response.status||code==='workspace_busy'&&response.status===423))throw failure(code);
 		throw failure('peer_unavailable');
 	} finally {if(!response.bodyUsed)await response.body?.cancel();}
 }
 export async function sendExchange(peer:Pick<Connector,'origin'|'token'>,data:unknown,signal:AbortSignal) {
 	const response=await post(peer,JSON.stringify(data),signal);
 	const value=await responseJson(response);exchangeBody(value,true);
+	return value;
+}
+export async function watchPeer(peer:Pick<Connector,'origin'|'token'|'remoteOriginId'>,originId:string,cursor:string|null,
+	signal:AbortSignal):Promise<WatchReply|undefined|'unsupported'> {
+	const body:WatchRequest={v:1,op:'watch',originId,cursor};
+	const response=await post(peer,JSON.stringify(body),signal,undefined,true);
+	if(response.status===204) {
+		requireSync(cursor!==null,'peer_unavailable');
+		return;
+	}
+	let value:unknown;
+	try {
+		value=await responseJson(response);
+		// Only an explicit legacy refusal counts, not invalid_body from our own JSON parser.
+		if(response.status===400) {
+			fields(value,'code','error');
+			requireSync(value.code==='invalid_body'&&typeof value.error==='string');
+			return 'unsupported';
+		}
+		watchReply(value);
+	} catch {throw failure('peer_unavailable');}
+	requireSync(value.originId===peer.remoteOriginId,'origin_mismatch');
+	requireSync(value.cursor!==cursor,'peer_unavailable');
 	return value;
 }
 export async function pull(peer:Connector,ref:Transfer,run:AbortSignal) {

@@ -323,6 +323,7 @@ async function hostGrant(page, button) {
 	const field = `${sync} input[aria-label="New sync token"]`;
 	const token = await page.waitForSelector(field, { visible: true });
 	assert.ok(await token.evaluate(el => el.readOnly && /^lhs1_[\w-]{43}$/.test(el.value)));
+	const credential = await token.evaluate(el => el.value);
 	await page.locator(button('Dismiss token')).click();
 	await page.waitForSelector(field, { hidden: true });
 	await noToken();
@@ -377,6 +378,45 @@ async function hostGrant(page, button) {
 	assert.equal(manual.autoAccept, 'off');
 	assert.deepEqual(manual.shares, disabled.shares);
 	await page.waitForSelector(button(matching), { hidden: true });
+	stage = 'session sync live invitation';
+	// The browser no longer holds the secret. Only this Node fixture plays the
+	// paired connector; do not put the credential in URLs or page diagnostics.
+	const endpoint = new URL('/api/session-sync', page.url());
+	const originId = randomUUID(), offerId = randomUUID(), chatId = `chat_${randomUUID()}`;
+	const createdAt = new Date().toISOString();
+	const identity = createHash('sha256').update(JSON.stringify(['chat', chatId, createdAt, 'teach'])).digest('hex');
+	const invitation = { offerId, chatId, identity, title: 'A lesson from the connector' };
+	const exchange = { op: 'exchange', offers: [invitation], accepted: [], closed: [], acks: [] };
+	async function machine(packet) {
+		const response = await fetch(endpoint, {
+			method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(30_000),
+			headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
+			body: JSON.stringify({ v: 1, originId, ...packet }),
+		});
+		assert.equal(response.status, 200);
+		const body = await response.text();
+		assert.ok(!body.includes('lhs1_'));
+		return JSON.parse(body);
+	}
+	const first = await machine(exchange);
+	assert.ok(first.op === 'exchange' && !first.accepted.includes(offerId));
+	const sent = performance.now();
+	await page.waitForFunction((sel, name) => [...document.querySelectorAll(`${sel} li`)].some(item =>
+		item.innerText.includes('Incoming invitation') && item.innerText.includes(name)), { timeout: 5000 }, sync, invitation.title);
+	const elapsed = performance.now() - sent;
+	assert.ok(elapsed < 5000);
+	console.log(`Incoming invitation visible ${Math.round(elapsed)} ms after exchange`);
+	await noToken();
+	await capture(page, button('Accept'), 'sync-incoming');
+	stage = 'session sync acceptance notification';
+	const initial = await machine({ op: 'watch', cursor: null });
+	assert.ok(initial.op === 'watch' && initial.originId === first.originId && initial.cursor && initial.offerIds === null);
+	const [linked] = await actionPeers('Accept');
+	assert.ok(linked.shares.some(s => s.offerId === offerId && s.state === 'accepted'));
+	const change = await machine({ op: 'watch', cursor: initial.cursor });
+	assert.ok(change.op === 'watch' && change.originId === first.originId && change.cursor !== initial.cursor);
+	assert.ok((await machine(exchange)).accepted.includes(offerId));
+	await noToken();
 	stage = 'session sync revocation';
 	assert.equal((await actionPeers('Revoke token')).length, 0);
 	await page.waitForSelector(button('Revoke token'), { hidden: true });

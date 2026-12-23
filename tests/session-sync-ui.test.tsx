@@ -4,6 +4,7 @@ import { it, type TestContext } from "node:test";
 import { parseHTML } from "linkedom";
 import { createRoot } from "react-dom/client";
 import { InteractionLayersProvider } from "../components/interaction-layers.tsx";
+import { ServerEventsProvider, type NotifySource } from "../components/server-events.tsx";
 import { SessionSync } from "../components/settings/session-sync.tsx";
 import type { SyncDirection, SyncPeerStatus, SyncShareStatus, SyncStatus } from "../src/core/session-sync.ts";
 import { installModalDom } from "./modal-dom.ts";
@@ -20,11 +21,17 @@ function connector(name: string, allow: SyncDirection): SyncPeerStatus {
 	return { id, name, role: "connector", origin: `https://${id}.invalid`, allow, automatic: allow, autoOffer: false, autoAccept: "off", shares: [], running: false };
 }
 
-async function open(t: TestContext, status: SyncStatus) {
+async function open(t: TestContext, status: SyncStatus, connect?: () => NotifySource) {
 	const dom = parseHTML("<!doctype html><html><body><div id='root'></div></body></html>");
 	const { document, window } = dom;
-	Object.defineProperty(document, "visibilityState", { value: "visible" });
+	let visibility = "visible";
+	Object.defineProperty(document, "visibilityState", { get: () => visibility });
+	async function show(visible: boolean) {
+		visibility = visible ? "visible" : "hidden";
+		await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")); });
+	}
 	const reads: (AbortSignal | null | undefined)[] = [];
+	const writes: (AbortSignal | null | undefined)[] = [];
 	const posts: Record<string, unknown>[] = [];
 	const next: { read?: Promise<Response>; post?: Response | Promise<Response> } = {};
 	let requests = 0;
@@ -36,6 +43,7 @@ async function open(t: TestContext, status: SyncStatus) {
 			if (url === "/api/chats" && method === "GET") return Response.json({ chats });
 			assert.equal(url, "/api/session-sync/peers");
 			if (method === "POST") {
+				writes.push(init?.signal);
 				const body = JSON.parse(String(init?.body));
 				// Check the submitted credential without putting it in assertion diagnostics.
 				if ("token" in body) body.token = body.token === pairingToken;
@@ -104,15 +112,119 @@ async function open(t: TestContext, status: SyncStatus) {
 		});
 	}
 	const messages = (role: string) => [...host.querySelectorAll(`[role="${role}"]`)].map(el => el.textContent).join(" ");
-	await act(async () => root.render(<InteractionLayersProvider><SessionSync /></InteractionLayersProvider>));
+	const panel = <InteractionLayersProvider><SessionSync /></InteractionLayersProvider>;
+	await act(async () => root.render(connect ? <ServerEventsProvider connect={connect}>{panel}</ServerEventsProvider> : panel));
 	assert.ok(host.querySelector('[data-testid="session-sync"]'));
 	assert.equal(button("Session sync").getAttribute("aria-expanded"), "false");
 	assert.equal(requests, 0);
 	await click("Session sync");
 	assert.equal(button("Session sync").getAttribute("aria-expanded"), "true");
 	assert.ok(reads.length > 0);
-	return { host, reads, posts, next, find, button, click, input, type, choice, check, select, choose, messages };
+	return { host, reads, writes, posts, next, requests: () => requests, show, find, button, click, input, type, choice, check, select, choose, messages };
 }
+
+async function live(t: TestContext, status: SyncStatus) {
+	t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+	const events = new Map<string, (data: string) => void>();
+	let reconnect!: () => void;
+	const ui = await open(t, status, () => ({
+		onEvent(name, callback) { events.set(name, callback); },
+		onOpen(callback) { reconnect = callback; callback(); }, // Open while collapsed.
+		close() { events.clear(); },
+	}));
+	const change = () => events.get("session-sync-changed")!("{}");
+	const tick = (ms: number) => act(async () => t.mock.timers.tick(ms));
+	return { ...ui, change, reconnect, tick };
+}
+
+it("coalesces invitations behind the latest read without losing the active peer, focus or draft", async t => {
+	const alpha = connector("Alpha", "both"), beta = connector("Beta", "both");
+	const status = { canHost: false, peers: [alpha, beta] };
+	const ui = await live(t, status);
+	const late = Promise.withResolvers<Response>(), held = Promise.withResolvers<Response>();
+	ui.next.read = late.promise;
+	ui.change(); ui.change();
+	await ui.tick(149);
+	assert.equal(ui.reads.length, 1);
+	await ui.tick(1);
+	assert.equal(ui.reads.length, 2);
+	const old = ui.reads.at(-1);
+	ui.next.read = held.promise;
+	await ui.click("Beta");
+	assert.ok(old?.aborted);
+	const field = ui.input(search)!;
+	await ui.type(search, "geom");
+	await ui.check(ui.choice("Geometry problems"));
+	field.focus();
+	const beforeInvitation = Response.json(status);
+	beta.shares = [{ offerId: "new", chatId: "c", title: "Calculus", source: "host", state: "offered", present: false }];
+	ui.change();
+	await ui.tick(150);
+	ui.change();
+	await ui.tick(150);
+	await act(async () => late.resolve(Response.json({ canHost: false, peers: [alpha] })));
+	assert.equal(ui.reads.length, 3);
+	assert.ok(!ui.reads.at(-1)?.aborted);
+	assert.equal(ui.button("Beta").getAttribute("aria-pressed"), "true");
+	await act(async () => held.resolve(beforeInvitation));
+	assert.equal(ui.reads.length, 4);
+	assert.match(ui.host.textContent!, /Incoming invitation · Calculus/);
+	assert.ok(ui.find("Accept") && ui.choice("Geometry problems")?.checked);
+	assert.equal(ui.input(search), field);
+	assert.equal(document.activeElement, field);
+	assert.equal(field.value, "geom");
+
+	// A missed invitation can make the checked draft ineligible while disconnected.
+	beta.shares.push({ offerId: "matching", chatId: "b", title: "Geometry problems", source: "host", state: "offered", present: true });
+	ui.reconnect();
+	await ui.tick(150);
+	assert.equal(ui.reads.length, 5);
+	assert.match(ui.messages("alert"), /no longer available/);
+	assert.ok(ui.button("Offer selected").disabled);
+	assert.deepEqual(ui.posts, []);
+});
+
+it("defers hidden invalidations to visibility, cancels reads on collapse and leaves submitted writes alone", async t => {
+	const peer = connector("Alpha", "both");
+	const status = { canHost: false, peers: [peer] };
+	const ui = await live(t, status);
+	ui.change();
+	await ui.show(false);
+	peer.running = true;
+	ui.change(); ui.reconnect();
+	await ui.tick(15_000);
+	assert.equal(ui.requests(), 2);
+	await ui.show(true);
+	assert.equal(ui.requests(), 4);
+	assert.match(ui.messages("status"), /Sync running/);
+
+	const read = Promise.withResolvers<Response>();
+	ui.next.read = read.promise;
+	ui.change();
+	await ui.tick(150);
+	assert.equal(ui.requests(), 6);
+	ui.change();
+	await ui.click("Session sync");
+	assert.ok(ui.reads.at(-1)?.aborted);
+	peer.running = false;
+	await act(async () => read.resolve(Response.json(status)));
+	ui.change(); ui.reconnect();
+	await ui.tick(15_000);
+	assert.equal(ui.requests(), 6);
+
+	await ui.click("Session sync");
+	const run = Promise.withResolvers<Response>();
+	ui.next.post = run.promise;
+	await ui.click("Pull");
+	ui.change();
+	await ui.tick(150);
+	await ui.click("Session sync");
+	assert.ok(!ui.writes.at(-1)?.aborted);
+	await act(async () => run.resolve(Response.json(status)));
+	await ui.tick(15_000);
+	assert.equal(ui.requests(), 9);
+	assert.deepEqual(ui.posts, [{ op: "run", peerId: peer.id, direction: "pull" }]);
+});
 
 it("keeps a filtered selection through polling, offers only that session and distinguishes pending from linked", async t => {
 	t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
@@ -293,7 +405,7 @@ it("connects with a masked token, bounds automatic and manual sync by the grant,
 it("shows a newly issued host token only until dismissal and revokes the selected grant", async t => {
 	const old: SyncPeerStatus = { id: "old", name: "Tablet", role: "host", allow: "push", autoOffer: false, autoAccept: "off", shares: [], running: false };
 	const status: SyncStatus = { canHost: true, peers: [old] };
-	const ui = await open(t, status);
+	const ui = await live(t, status);
 	assert.ok(!ui.find("Offer selected") && !ui.input("New sync token"));
 	const grants = ui.select("Grant direction")!;
 	assert.equal(grants.querySelector('option[value="push"]')?.textContent, "Receive");
@@ -301,14 +413,30 @@ it("shows a newly issued host token only until dismissal and revokes the selecte
 	const grant: SyncPeerStatus = { ...old, id: "new", name: "Laptop", allow: "both" };
 	await ui.type("Link name", grant.name);
 	status.peers.push(grant);
-	ui.next.post = Response.json({ ...status, token: pairingToken });
+	const issue = Promise.withResolvers<Response>(), fresh = Promise.withResolvers<Response>();
+	ui.next.post = issue.promise;
 	await ui.click("Create token");
+	ui.change();
+	await ui.tick(150);
+	ui.change();
+	await ui.tick(150);
+	assert.equal(ui.reads.length, 1);
+	assert.ok(!ui.writes.at(-1)?.aborted);
+	ui.next.read = fresh.promise;
+	await act(async () => issue.resolve(Response.json({ ...status, token: pairingToken })));
+	assert.equal(ui.reads.length, 2);
 	assert.deepEqual(ui.posts, [{ op: "issue", name: grant.name, allow: "both" }]);
 	assert.equal(ui.button(grant.name).getAttribute("aria-pressed"), "true");
 	const token = ui.input("New sync token");
 	assert.ok(token?.hasAttribute("readonly") && token.value === pairingToken);
 	await ui.click("Dismiss token");
 	assert.ok(!ui.input("New sync token") && !ui.host.innerHTML.includes(pairingToken));
+	grant.shares = [{ offerId: "new", chatId: "c", title: "Calculus", source: "connector", state: "offered", present: false }];
+	await act(async () => fresh.resolve(Response.json(status)));
+	await ui.tick(150);
+	assert.ok(ui.find("Accept") && !ui.input("New sync token") && !ui.host.innerHTML.includes(pairingToken));
+	assert.equal(ui.reads.length, 2);
+	assert.equal(ui.posts.length, 1);
 	await ui.click("Refresh");
 	assert.ok(!ui.input("New sync token") && !ui.find("Dismiss token"));
 	assert.ok(ui.find("Offer selected") && !ui.select("Automatic sync"));

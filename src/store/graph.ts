@@ -39,6 +39,7 @@ import { ledgerFiles, positionsFile, sourcesFile } from "../../config.ts";
 import { assertGraphFormat, ensureGraphFormat } from "./graph-format.ts";
 import { isCheckpoint, isCoverageEntry, isGraphChain, isGraphNode, isNotesSource, isPosition, isRecord } from "./graph-guards.ts";
 import { removeLeftoverTemps, writeFileAtomicSync } from "./atomic-write.ts";
+import { sessionChanged } from "./session-changes.ts";
 import type {
 	GraphChain,
 	GraphNode,
@@ -86,11 +87,22 @@ function readValid<T>(file: string, isValid: (v: unknown) => v is T): T[] {
 	return readRawLines(file).filter(isValid);
 }
 
+function signalProvenance({ provenance }: GraphNode | GraphChain): void {
+	if (!provenance.length) return sessionChanged({ kind: "graph" });
+	const seen = provenance.length > 1 ? new Set<string>() : undefined;
+	for (const { chatId } of provenance) {
+		if (seen?.has(chatId)) continue;
+		seen?.add(chatId);
+		sessionChanged({ kind: "saved", chatId });
+	}
+}
+
 // ─── the port implementation ────────────────────────────────────────────────
 
 export const graphStore: GraphStore = {
 	appendNode(node: GraphNode): void {
 		appendLine(ledgerFiles().nodes, node);
+		signalProvenance(node);
 	},
 	/** Raw node lines in append order. A node id may appear on more than
 	 *  one line (a later session's LINK-append: phrasings + provenance); the
@@ -103,6 +115,7 @@ export const graphStore: GraphStore = {
 	 *  conclusion). */
 	appendChain(assertion: GraphChain): void {
 		appendLine(ledgerFiles().chains, assertion);
+		signalProvenance(assertion);
 	},
 	readChains(): GraphChain[] {
 		return readValid(ledgerFiles().chains, isGraphChain);
@@ -110,6 +123,7 @@ export const graphStore: GraphStore = {
 
 	appendCheckpoint(checkpoint: SessionCheckpoint): void {
 		appendLine(ledgerFiles().sessions, checkpoint);
+		sessionChanged({ kind: "saved", chatId: checkpoint.chatId });
 	},
 	readCheckpoints(): SessionCheckpoint[] {
 		return readValid(ledgerFiles().sessions, isCheckpoint);
@@ -117,6 +131,7 @@ export const graphStore: GraphStore = {
 
 	appendCoverage(entry: CoverageEntry): void {
 		appendLine(ledgerFiles().coverage, entry);
+		sessionChanged({ kind: "saved", chatId: entry.chatId });
 	},
 	readCoverage(): CoverageEntry[] {
 		return readValid(ledgerFiles().coverage, isCoverageEntry);
@@ -161,6 +176,7 @@ export const graphStore: GraphStore = {
 	},
 	writePositions(positions: Record<string, Position>): void {
 		writePositionMap(positions);
+		sessionChanged({ kind: "graph" });
 	},
 
 	/** THE DESTRUCTIVE SEAM (wave 6 session deletion): atomic full-content
@@ -180,7 +196,8 @@ export const graphStore: GraphStore = {
 			coverage: ledgerFiles().coverage,
 			checkpoints: ledgerFiles().sessions,
 		} as const;
-		for (const [key, records] of Object.entries(next) as [keyof typeof files, unknown[]][]) {
+		const entries = Object.entries(next) as [keyof typeof files, unknown[]][];
+		for (const [key, records] of entries) {
 			const file = files[key];
 			fs.mkdirSync(path.dirname(file), { recursive: true });
 			// JSONL: one record per line, trailing newline — the reader
@@ -189,6 +206,7 @@ export const graphStore: GraphStore = {
 			writeFileAtomicSync(file, body);
 			removeLeftoverTemps(file); // crash leftovers would still hold the purged records
 		}
+		if (entries.length) sessionChanged({ kind: "graph" });
 	},
 };
 

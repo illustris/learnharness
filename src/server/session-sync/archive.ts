@@ -162,7 +162,7 @@ export async function receive(ref:Transfer,op:Upload,deliveryId:string,revision:
 			}
 			if(plan.changes.length) {
 				await commitPlan(boundPlan,op.dir,checkedHash,optionsHash);
-				notifyImport(plan);
+				notifyImport(plan,ref.peerId);
 				now.clean=revision;
 			}
 			now.present=true;now.received=deliveryId;now.base=base;

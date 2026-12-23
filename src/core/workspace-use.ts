@@ -22,6 +22,9 @@ function gate() {
 	return state;
 }
 export function workspaceBusy() {return !!gate().cut;}
+export function workspaceInUse() {
+	const state=gate();return state.uses>0||!!state.cut;
+}
 export function workspaceBlocked() {return gate().blocked;}
 export function blockWorkspace() {gate().blocked=true;}
 export async function waitForArchiveCut() {

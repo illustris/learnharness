@@ -32,6 +32,7 @@ after(() => {
 
 const { userPaths, positionsFile, sourcesFile, sourceOrganizationFile } = await import("../config.ts");
 const { runAs } = await import("../src/core/user-context.ts");
+const { workspaceOwner } = await import("../src/core/workspace-use.ts");
 const { subscribe } = await import("../src/core/event-bus.ts");
 const { CURRENT_CHAT_VERSION, ARCHIVED_CHAT_VERSION, buildSubagentSteer } = await import("../src/core/contracts.ts");
 const { activeProblemOf, danglingQuestionOf, newUserMessage } = await import("../src/core/native-messages.ts");
@@ -49,6 +50,7 @@ const { ensureSyncOrigin } = await import("../src/server/learning-archives/origi
 const { branchKey } = await import("../src/server/learning-archives/receipts.ts");
 const { ensureRecovered } = await import("../src/server/learning-archives/recovery.ts");
 const { issue, peers, update } = await import("../src/server/session-sync/state.ts");
+const { installAutomaticSink } = await import("../src/server/session-sync/signals.ts");
 const { freeze, stageUpload, receive, acknowledge } = await import("../src/server/session-sync/archive.ts");
 
 type User = UserPaths & { sub: string; originId: string };
@@ -397,7 +399,7 @@ test("independent edits with equal identity stop only the divergent offers, with
 		assert.equal(stopped.clean, undefined);
 		assert.equal(stopped.received, undefined);
 	}
-	assert.deepEqual(events, []);
+	assert.deepEqual(events, ids.map(() => "session-sync-changed"));
 	assert.deepEqual(before(local), left);
 	assert.deepEqual(before(host), right);
 	const other = chat(local, good);
@@ -420,5 +422,50 @@ test("an occupied practice target cannot silently remap the native problem to a 
 	assert.equal((await share(host, drill.id)).state, "conflict");
 	assert.ok(!runAs(host, () => chatStore.getChat(drill.id)));
 	assert.deepEqual(runAs(host, () => graphStore.readNodes()), [existing]);
-	assert.deepEqual(events, []);
+	assert.deepEqual(events, ["session-sync-changed"]);
+});
+
+test("committed session and graph changes wake another accepted link, never their source or a replay", async t => {
+	const id = "chat_forward", record = lesson(id);
+	const { local, host } = await pair(record);
+	await send(local, host, id);
+	const other = await owner(), peerId = randomUUID(), offerId = randomUUID();
+	const token = await runAs(other, () => issue("Laptop", "push"));
+	await runAs(local, () => update(list => {
+		const source = list[0]!;
+		assert.ok(source.role === "connector");
+		source.automatic = "both";
+		list.push({ id: peerId, name: "Other", role: "connector", token, allow: "push", automatic: "push",
+			origin: "https://other.invalid", remoteOriginId: other.originId,
+			shares: [{ offerId, chatId: id, title: record.title, identity: branchKey(record), source: "connector", state: "accepted", present: true }] });
+	}));
+	const key = runAs(local, workspaceOwner), modes = new Map<string, string>();
+	const wakes: [string, string[] | null][] = [];
+	installAutomaticSink({
+		configure(owner, peer, mode) { if (owner === key) modes.set(peer, mode); },
+		wake(owner, peer, hint) { if (owner === key) wakes.push([peer, hint && [...hint]]); },
+	});
+	assert.deepEqual(modes, new Map([[local.ref(id).peerId, "both"], [peerId, "push"]]));
+	const events = publications(t, local);
+	put(host, { ...chat(host, id), title: "Updated elsewhere" });
+	await send(host, local, id, async packet => {
+		assert.deepEqual(wakes, [], "staging is not publication");
+		await deliver(local, id, packet);
+		assert.equal(chat(local, id).title, "Updated elsewhere");
+		assert.deepEqual(wakes.splice(0), [[peerId, [offerId]]]);
+	});
+	assert.deepEqual(wakes, [], "delivery retry after a lost acknowledgement");
+	events.length = 0;
+	const node = fact("n_two", "A pair is two", id);
+	runAs(host, () => graphStore.appendNode(node));
+	await send(host, local, id, async packet => {
+		await deliver(local, id, packet);
+		assert.deepEqual(wakes.splice(0), [[peerId, null]], "graph publication requires full reconciliation");
+		// A fresh delivery ID also exercises the planner's no-op path, not just received-ID deduplication.
+		await deliver(local, id, { ...packet, deliveryId: randomUUID() });
+	});
+	assert.deepEqual(wakes, []);
+	assert.equal(events.filter(event => event === "workspace-imported").length, 1);
+	assert.ok(!events.includes("record-changed"));
+	assert.deepEqual(runAs(local, () => graphStore.readNodes()), [node]);
 });

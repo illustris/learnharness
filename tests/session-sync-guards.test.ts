@@ -121,7 +121,7 @@ function deliver(ref: Transfer, packet: Packet) {
 
 // Inventory covers every native record and the receipt book, but not the sync
 // checkpoint. Check success markers too: a redundant commit could write equal bytes.
-async function noPublication(action: () => Promise<void>) {
+async function noPublication(action: () => Promise<void>, statusChanged = false) {
 	const dir = await mkdtemp(join(root, "comparison-")), success = join(archiveDir(), "success");
 	async function capture() {
 		return { hash: (await captureInventory(dir)).hash, commits: existsSync(success) ? (await readdir(success)).sort() : [] };
@@ -130,10 +130,10 @@ async function noPublication(action: () => Promise<void>) {
 	const unsubscribe = subscribe(event => events.push(event.type));
 	try { await action(); } finally { unsubscribe(); }
 	assert.deepEqual(await capture(), before);
-	assert.deepEqual(events, []);
+	assert.deepEqual(events, statusChanged ? ["session-sync-changed"] : []);
 }
 async function reject(ref: Transfer, packet: Packet, code: string, state: string) {
-	await noPublication(() => assert.rejects(deliver(ref, packet), { code }));
+	await noPublication(() => assert.rejects(deliver(ref, packet), { code }), state !== "accepted");
 	const current = await share();
 	assert.equal(current.state, state);
 	assert.equal(current.received, undefined);
@@ -234,7 +234,7 @@ for (const action of ["stop", "revoke"] as const) {
 				return run(work);
 			};
 			await noPublication(() => assert.rejects(receive(ref, op, packet.deliveryId, packet.revision, signal),
-				{ code: action === "stop" ? "not_found" : "unauthorized" }));
+				{ code: action === "stop" ? "not_found" : "unauthorized" }), true);
 		});
 		if (action === "stop") assert.equal((await share()).state, "stopped");
 		else assert.deepEqual(await peers(), []);
@@ -295,7 +295,7 @@ hosted("a committed first delivery can be re-acknowledged after restart without 
 		assert.equal(restored.received, packet.deliveryId);
 		assert.ok(restored.base);
 		await deliver(ref, packet);
-	});
+	}, true);
 });
 
 hosted("a compatible prefix receipt does not approve a different first delivery after restart", async ref => {

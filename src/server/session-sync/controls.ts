@@ -4,11 +4,11 @@ import {isAutoAccept,isDirection,permits} from '../../store/session-sync.ts';
 import {apiRequestRefusal} from '../desktop-access.ts';
 import {hostedConfig} from '../hosted-config.ts';
 import {jsonBody} from '../learning-archives/http.ts';
-import {failure,requireSync} from './errors.ts';
+import {failure,needsPairing,requireSync} from './errors.ts';
 import {syncResponse} from './http.ts';
 import {fields,id} from './protocol.ts';
-import {connect,connector,needsPairing,running,runPeerSync} from './runner.ts';
-import {accept,issue,loadOwner,offer,peers,remove,setAutoAccept,setAutoOffer,stop,update} from './state.ts';
+import {connect,running,runPeerSync} from './runner.ts';
+import {accept,connector,issue,loadOwner,offer,peers,remove,setAutoAccept,setAutoOffer,stop,update} from './state.ts';
 
 async function action(request:Request):Promise<Pick<SyncStatus,'token'|'result'>> {
 	requireSync(request.headers.get('content-type')?.split(';')[0]==='application/json');

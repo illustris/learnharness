@@ -99,6 +99,19 @@ test("skipped records do not notify; preference-only commits announce no unrelat
 	assert.deepEqual(received, [{ type: "workspace-imported", sections: ["appearance", "models"] }]);
 });
 
+test("a graph-only sync publishes a content-free import marker only to the destination", t => {
+	const received: ServerEvent[] = [], foreign: ServerEvent[] = [];
+	t.after(runAs(alice, () => subscribe(event => received.push(event))));
+	t.after(runAs(bob, () => subscribe(event => foreign.push(event))));
+	const change = plan();
+	change.changes = change.changes.filter(record => record.kind === "organization");
+	change.jobChatIds.clear();
+	change.result.sessionIds = [];
+	change.sections = [];
+	runAs(alice, () => notifyImport(change, "private-peer"));
+	assert.deepEqual(received, [{ type: "sources-changed" }, { type: "workspace-imported", sections: [], sync: true }]);
+	assert.deepEqual(foreign, []);
+});
 test("an import supersedes old GETs, queued saves and delayed ACKs without remounting a dirty Settings field", async t => {
 	const dom = parseHTML("<html><body><div id='root'></div></body></html>");
 	// Load the browser barrel only after isolated config has been installed.
@@ -109,6 +122,7 @@ test("an import supersedes old GETs, queued saves and delayed ACKs without remou
 	const oldRender = Promise.withResolvers<Response>(), importedRender = Promise.withResolvers<Response>();
 	const oldNames = Promise.withResolvers<Response>();
 	let graphReads = 0;
+	let nodeName = "New name";
 	let themes = oldThemes.promise, render = oldRender.promise;
 	const writes: string[] = [], rendered: GraphRenderSettings[] = [];
 	const request = async (input: unknown, init?: RequestInit) => {
@@ -122,7 +136,7 @@ test("an import supersedes old GETs, queued saves and delayed ACKs without remou
 		if (url === "/api/settings") return Response.json({ settings });
 		if (url === "/api/graph") {
 			if (++graphReads === 1) return oldNames.promise;
-			return Response.json({ nodes: [{ id: "n_one", name: "New name" }] });
+			return Response.json({ nodes: [{ id: "n_one", name: nodeName }] });
 		}
 		if (url === "/api/themes") return themes;
 		if (url === "/api/graph/render-settings") return render;
@@ -143,7 +157,7 @@ test("an import supersedes old GETs, queued saves and delayed ACKs without remou
 		}
 	});
 	// React DOM and the component tree must initialize against the fixture DOM.
-	const { ServerEventsProvider } = await import("../components/server-events.tsx");
+	const { ServerEventsProvider, useServerEvent } = await import("../components/server-events.tsx");
 	const { useGraphRenderSettings } = await import("../components/graph-render-settings.ts");
 	const { InteractionLayersProvider } = await import("../components/interaction-layers.tsx");
 	const { AppearanceProvider, useAppearance } = await import("../components/settings/appearance.tsx");
@@ -161,7 +175,9 @@ test("an import supersedes old GETs, queued saves and delayed ACKs without remou
 	const imported = () => callbacks.get("workspace-imported")!(JSON.stringify({ sections: ["appearance", "models"] }));
 	let edit!: (update: (value: GraphRenderSettings) => GraphRenderSettings) => void;
 	let graph!: GraphRenderSettings, activeTheme = "";
+	let lastImport: unknown;
 	function Probe() {
+		useServerEvent("workspace-imported", payload => { lastImport = payload; });
 		activeTheme = useAppearance().activeTheme.id;
 		const state = useGraphRenderSettings();
 		graph = state.settings;
@@ -244,10 +260,33 @@ test("an import supersedes old GETs, queued saves and delayed ACKs without remou
 		render = Promise.resolve(Response.json(DEFAULT_RENDER_SETTINGS));
 		const refresh = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "Refresh");
 		assert.ok(refresh);
+		const notice = () => container.textContent?.includes("Workspace imported.");
+		assert.equal(notice(), true);
 		await act(async () => refresh.click());
 		assert.equal(dom.document.documentElement.style.getPropertyValue("--lh-prose-size"), "15px");
 		assert.equal(field(), input);
 		assert.equal(input.value, "19");
+		assert.equal(notice(), false);
+
+		// A graph-only publication has no settings sections or chat events. An
+		// already-open consumer must still drop cached names and read the new graph.
+		await act(async () => toggle.click());
+		const metadata = () => dom.document.querySelector('[data-testid="metadata-box"]')!.textContent ?? "";
+		assert.match(metadata(), /New name/);
+		nodeName = "Synced name";
+		const publish = (sync: unknown) => callbacks.get("workspace-imported")!(JSON.stringify({ sections: ["unknown"], sync, sourcePeerId: "private" }));
+		await act(async () => publish(true));
+		assert.deepEqual(lastImport, { sections: [], sync: true });
+		assert.match(metadata(), /Synced name/);
+		assert.equal(notice(), false);
+		await act(async () => toggle.click());
+		await act(async () => publish("true"));
+		assert.deepEqual(lastImport, { sections: [] });
+		assert.equal(notice(), true, "only literal true suppresses the import notice");
+		const dismiss = [...container.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "Dismiss");
+		assert.ok(dismiss);
+		await act(async () => dismiss.click());
+		assert.equal(notice(), false);
 	} finally {
 		off();
 		await act(async () => app.unmount());

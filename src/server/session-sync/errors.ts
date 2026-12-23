@@ -15,6 +15,9 @@ const errors={
 	storage_full:[507,'Insufficient storage.'],
 } as const;
 export type SyncCode=keyof typeof errors;
+export function needsPairing(error?:string) {
+	return error==='origin_mismatch'||error==='peer_unauthorized'||error==='forbidden';
+}
 export function failure(code:SyncCode,nextOffset?:number) {
 	const [status,message]=errors[code];
 	return new ArchiveError(status,code,message,nextOffset===undefined?undefined:{nextOffset});

@@ -2,8 +2,10 @@ import React, { act } from "react";
 (globalThis as Record<string, unknown>).React = React;
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { Chat } from "../components/chat.tsx";
 import { KeyboardShortcuts } from "../components/keyboard-shortcuts.tsx";
+import { useNotifyHub } from "../components/server-events.tsx";
 import { useInteractionLayers, type InteractionLayersController } from "../components/interaction-layers.tsx";
 import type { LhMessage } from "../src/core/native-messages.ts";
 import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
@@ -11,6 +13,9 @@ import { mountPluginChrome } from "./helpers/plugin-chrome.tsx";
 // Exercise Chat -> DockOverlay -> QuestionDock, not a test-authored notification bridge.
 for (const thinking of [false, true]) for (const overflow of [false, true]) test(`production Chat isolates ${thinking ? "thinking" : "answer"} edits with fresh ${overflow ? "overflow" : "inline"} and shortcut actions`, async () => {
   let ownerRenders = 0, controller!: InteractionLayersController;
+  let syncLesson!: () => void;
+  let canonical: Promise<string> | undefined;
+  const writes: string[] = [];
   // Count the actual component function without replacing its hooks or children.
   const TrackedChat = new Proxy(Chat, { apply(target, self, args) { ownerRenders++; return Reflect.apply(target, self, args); } });
   const messages: LhMessage[] = [{
@@ -22,6 +27,8 @@ for (const thinking of [false, true]) for (const overflow of [false, true]) test
   }];
   function Session() {
     controller = useInteractionLayers();
+    const hub = useNotifyHub()!;
+    syncLesson = () => hub.dispatch("workspace-imported", JSON.stringify({ sections: [], sync: true }));
     return <><KeyboardShortcuts /><TrackedChat chatId="one" title="Synthetic lesson" initialMessages={messages} /></>;
   }
   const savedObserver = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
@@ -50,11 +57,12 @@ for (const thinking of [false, true]) for (const overflow of [false, true]) test
         Object.defineProperty(prototype, "getAnimations", { configurable: true, value: () => [] });
         Object.defineProperty(prototype, "offsetWidth", { configurable: true, get() { return this.clientWidth; } });
         return () => { for (const { object, key, descriptor } of saved) { if (descriptor) Object.defineProperty(object, key, descriptor); else Reflect.deleteProperty(object, key); } };
-      }, fetch: async input => {
+      }, fetch: async (input, init) => {
         const url = String(input);
+        if (init?.method && init.method !== "GET") writes.push(url);
         if (url === "/api/models") return Response.json({ providers: [], models: [], slots: {} });
         if (url === "/api/settings") return Response.json({});
-        if (url === "/api/chats/one") return Response.json({ id: "one", messages });
+        if (url === "/api/chats/one") return Response.json({ id: "one", title: await canonical, messages, turnInFlight: false });
         if (url === "/api/chats/one/side-chats") return Response.json({ threads: [] });
         if (url === "/api/jobs?chatId=one") return Response.json({ jobs: [], turnInFlight: false });
         assert.fail(`Unexpected fixture request: ${url}`);
@@ -77,6 +85,25 @@ for (const thinking of [false, true]) for (const overflow of [false, true]) test
     assert.equal(ownerRenders, baseline, "draft notification must not invalidate production Chat");
     await mounted.click(button());
     await type("shortcut draft");
+
+    // A saved rename lands while the learner is still answering the same question.
+    const field = editor();
+    const title = () => mounted.document.querySelector("[data-plugin-chrome-title]")!.textContent;
+    assert.equal(title(), "Synthetic lesson");
+    const saved = Promise.withResolvers<string>();
+    canonical = saved.promise;
+    await act(async () => syncLesson());
+    assert.equal(editor(), field, "the pending canonical read must not unmount the editor");
+    await act(async () => {
+      saved.resolve("Synced lesson");
+      // Let the canonical GET and response body finish inside this act scope.
+      await setImmediate();
+    });
+    canonical = undefined;
+    assert.equal(title(), "Synced lesson");
+    assert.equal(editor(), field);
+    assert.equal(field.textContent, "shortcut draft");
+    assert.deepEqual(writes, [], "refresh must not submit the draft or start inference");
     const key = new window.Event("keydown", { bubbles: true, cancelable: true });
     Object.assign(key, { key: "d", code: "KeyD", metaKey: true, shiftKey: true });
     await act(async () => { controller.captureKeyDown(key as KeyboardEvent); mounted.document.body.dispatchEvent(key); });

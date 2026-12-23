@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { getEventListeners } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { after, afterEach, test } from "node:test";
+import { after, afterEach, test, type TestContext } from "node:test";
 import { NextRequest } from "next/server";
 import type { UserPaths } from "../config.ts";
 import type { SyncDirection, SyncStatus } from "../src/core/session-sync.ts";
-import type { Exchange } from "../src/server/session-sync/protocol.ts";
+import type { Exchange, WatchReply, WatchRequest } from "../src/server/session-sync/protocol.ts";
 
 // Config and the app route barrel both capture process state at import time.
 const root = mkdtempSync(join(tmpdir(), "lh-sync-routes-"));
@@ -38,6 +39,9 @@ const { digest, uuid } = await import("../src/store/learning-archives/records.ts
 const { branchKey } = await import("../src/server/learning-archives/receipts.ts");
 const { readArchive } = await import("../src/server/learning-archives/codec.ts");
 const { initializeSessionSync } = await import("../src/server/session-sync/runner.ts");
+const { claimWorkspaceUse, withArchiveCut, workspaceOwner } = await import("../src/core/workspace-use.ts");
+const { chatStore } = await import("../src/store/chats.ts");
+const watches = await import("../src/server/session-sync/watch.ts");
 const { proxy } = await import("../proxy.ts");
 const { POST } = await import("../app/api/session-sync/route.ts");
 const { GET, POST: manage } = await import("../app/api/session-sync/peers/route.ts");
@@ -140,6 +144,213 @@ function chunk(link: Link, offerId: string) {
 	return post("x", { ...auth(link), "content-type": "application/octet-stream", "x-lh-sync": "1", "x-lh-origin": link.originId,
 		"x-lh-offer": offerId, "x-lh-delivery": randomUUID(), "x-lh-revision": digest("x"), "x-lh-size": "1", "x-lh-offset": "0" });
 }
+
+function watch(link: Link, cursor: string | null = null): WatchRequest {
+	return { v: 1, op: "watch", originId: link.originId, cursor };
+}
+const poll = (link: Link, cursor: string | null = null) => POST(post(watch(link, cursor), auth(link)));
+async function changed(response: Promise<Response>, originId: string, offerIds: string[] | null, previous?: string) {
+	const reply = await json<WatchReply>(response);
+	const { cursor } = reply;
+	assert.ok(uuid.test(cursor) && cursor !== previous && cursor !== originId);
+	assert.deepEqual(reply, { v: 1, op: "watch", originId, cursor, offerIds });
+	return cursor;
+}
+async function empty(response: Promise<Response>) {
+	const res = await response;
+	checked(res, 204);
+	assert.equal(res.body, null);
+}
+async function hold(t: TestContext, link: Link, cursor: string, handler = POST) {
+	const controller = new AbortController();
+	const req = new Request(post(watch(link, cursor), auth(link)), { signal: controller.signal });
+	const registered = Promise.withResolvers<void>();
+	const attach = req.signal.addEventListener.bind(req.signal);
+	// Registration and cursor comparison share one turn. Don't guess when the async owner read finishes.
+	t.mock.method(req.signal, "addEventListener", (...args: Parameters<AbortSignal["addEventListener"]>) => {
+		attach(...args);
+		// The JSON reader also installs an abort listener while it owns the stream.
+		if (args[0] === "abort" && req.bodyUsed && !req.body?.locked) registered.resolve();
+	});
+	const response = handler(req).then(res => {
+		assert.equal(getEventListeners(req.signal, "abort").length, 0);
+		return res;
+	});
+	await Promise.race([registered.promise, response.then(res => assert.fail(`watch returned ${res.status} before registration`))]);
+	// Drain the admission lease before a synchronous store edit, without a timer.
+	await refused(poll(link, cursor), 409, "sync_busy");
+	return { response, abort: () => controller.abort() };
+}
+async function pairedHost(u: User, ...chatIds: string[]) {
+	const link = await issue(u, "pull");
+	for (const id of chatIds) save(u, id);
+	await action(u, { op: "offer", peerId: link.peerId, chatIds });
+	const { originId, offers } = await exchange(link);
+	await exchange(link, { accepted: offers.map(s => s.offerId) });
+	const cursor = await changed(poll(link), originId, null);
+	return { link, originId, offers, cursor };
+}
+
+test("watch cannot pair, borrow an ambient identity or change either origin; it accepts only the exact pinned envelope", async () => {
+	const a = user(), b = user(), unpaired = await issue(a), other = await issue(b);
+	await refused(poll(unpaired), 409, "origin_mismatch");
+	const link = { ...unpaired, originId: randomUUID() };
+	const { originId } = await exchange(link);
+	assert.deepEqual(await exchange(link), { ...envelope(link), originId, allow: "both" });
+	await exchange(other);
+	const forged = { cookie: "lh_session=good", "x-lh-user": b.sub, "x-lh-workspace": runAs(b, currentWorkspaceBinding)! };
+	const body = watch(link);
+	setSessionVerifierForTests(async () => ({ sub: b.sub, exp: 9999999999 }));
+	await unread(post(body, forged));
+	for (const authorization of ["", "Bearer lhs1_bad", `Bearer lhs1_${randomBytes(32).toString("base64url")}`]) {
+		await unread(post(body, { ...forged, authorization }));
+	}
+	for (const headers of [auth(other), auth(link)]) {
+		await refused(POST(post(watch(unpaired), headers)), 409, "origin_mismatch");
+	}
+	await refused(POST(post(body, auth(other))), 409, "origin_mismatch");
+	await refused(poll({ ...link, originId }), 409, "origin_mismatch");
+	for (const patch of [{ v: 2 }, { originId: "bad" }, { cursor: undefined }, { cursor: 1 }, { cursor: "bad" },
+		{ offerIds: [] }, { peerId: link.peerId }, { owner: b.sub }]) {
+		await refused(POST(post({ ...body, ...patch }, auth(link))), 400, "invalid_body");
+	}
+	await unread(post(body, auth(link), path + "?watch"), 404, "not_found");
+	const cursor = await changed(POST(post(body, { ...auth(link), ...forged })), originId, null);
+	assert.equal(await changed(poll(link, randomUUID()), originId, null), cursor);
+	await action(a, { op: "remove", peerId: link.peerId });
+	await unread(post(watch(link, cursor), auth(link)));
+});
+
+test("held watches isolate simultaneous owners across bundles, release the writer and cut, and defer only live content", async t => {
+	// Load independent module instances, as in separate Next route bundles.
+	const http: { sessionSyncExchange: typeof POST } = await import(new URL("../src/server/session-sync/http.ts?duplicate", import.meta.url).href);
+	const store: { chatStore: typeof chatStore } = await import(new URL("../src/store/chats.ts?duplicate", import.meta.url).href);
+	const a = user(`org:${randomUUID()}/watch`), b = user();
+	const left = await pairedHost(a, "shared", "second"), right = await pairedHost(b, "shared");
+	save(a, "private");
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const [first, second] = await Promise.all([hold(t, left.link, left.cursor), hold(t, right.link, right.cursor, http.sessionSyncExchange)]);
+	await action(a);
+	await runAs(a, () => withArchiveCut(async () => {}));
+	runAs(a, () => chatStore.renameChat("private", "PRIVATE_unshared"));
+	runAs(b, () => chatStore.renameChat("shared", "PRIVATE_other_owner"));
+	await changed(second.response, right.originId, [right.offers[0]!.offerId], right.cursor);
+	const busy = () => refused(poll(left.link, left.cursor), 409, "sync_busy");
+	await busy();
+	const release = runAs(a, claimWorkspaceUse);
+	try {
+		runAs(a, () => {
+			store.chatStore.renameChat("shared", "PRIVATE_prefix");
+			store.chatStore.renameChat("shared", "PRIVATE_settled");
+			t.mock.timers.tick(500);
+		});
+		await busy();
+	} finally { release(); }
+	runAs(a, () => t.mock.timers.tick(499));
+	await busy();
+	runAs(a, () => t.mock.timers.tick(1));
+	await changed(first.response, left.originId, [left.offers[0]!.offerId], left.cursor);
+});
+
+test("watch retries retain unacknowledged edits, filter stopped shares and recover stale and restarted cursors", async t => {
+	const u = user(), { link, originId, offers, cursor } = await pairedHost(u, "one", "two");
+	const one = offers[0]!.offerId, two = offers[1]!.offerId;
+	const pending = await hold(t, link, cursor);
+	runAs(u, () => chatStore.renameChat("one", "PRIVATE_first"));
+	const lost = await changed(pending.response, originId, [one], cursor);
+	assert.equal(await changed(poll(link, cursor), originId, [one]), lost);
+	runAs(u, () => chatStore.renameChat("two", "PRIVATE_second"));
+	const combined = await changed(poll(link, cursor), originId, [one, two], lost);
+	assert.equal(await changed(poll(link, lost), originId, null), combined);
+	await action(u, { op: "stop", peerId: link.peerId, offerId: one });
+	const filtered = await changed(poll(link, cursor), originId, [two], combined);
+	const next = await hold(t, link, filtered);
+	await action(u, { op: "stop", peerId: link.peerId, offerId: two });
+	const stopped = await changed(next.response, originId, [], filtered);
+	assert.equal(await changed(poll(link, cursor), originId, null), stopped);
+	// The second bundle must invalidate the original bundle's slot too.
+	const other: typeof watches = await import(new URL("../src/server/session-sync/watch.ts?duplicate", import.meta.url).href);
+	other.dropWatch(runAs(u, workspaceOwner), link.peerId);
+	await changed(poll(link, stopped), originId, null, stopped);
+});
+
+test("receive-only hosts wake for consent without disclosing IDs, even while a lesson is active", async t => {
+	const u = user(), link = await issue(u, "push"), row = invitation("incoming");
+	save(u, row.chatId);
+	const { originId } = await exchange(link, { offers: [row] });
+	const cursor = await changed(poll(link), originId, null);
+	const pending = await hold(t, link, cursor);
+	const release = runAs(u, claimWorkspaceUse);
+	try {
+		await action(u, { op: "accept", peerId: link.peerId, offerId: row.offerId, present: true });
+		const accepted = await changed(pending.response, originId, [], cursor);
+		assert.deepEqual((await exchange(link)).accepted, [row.offerId]);
+		const next = await hold(t, link, accepted);
+		runAs(u, () => chatStore.renameChat(row.chatId, "PRIVATE_local"));
+		await action(u, { op: "stop", peerId: link.peerId, offerId: row.offerId });
+		await changed(next.response, originId, [], accepted);
+	} finally { release(); }
+});
+
+test("watch timeout and abort return no data or status writes; a revoked waiter cannot receive a stale reply", async t => {
+	const u = user(), { link, cursor } = await pairedHost(u, "topic");
+	const before = statSync(u.registry, { bigint: true });
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const scheduled = t.mock.method(globalThis, "setTimeout"), cleared = t.mock.method(globalThis, "clearTimeout");
+	const first = await hold(t, link, cursor);
+	t.mock.timers.tick(24_999);
+	await refused(poll(link, cursor), 409, "sync_busy");
+	t.mock.timers.tick(1);
+	await empty(first.response);
+	const disconnected = await hold(t, link, cursor);
+	disconnected.abort();
+	await empty(disconnected.response);
+	const revoked = await hold(t, link, cursor);
+	const idle = statSync(u.registry, { bigint: true });
+	assert.equal(idle.ino, before.ino);
+	assert.equal(idle.mtimeNs, before.mtimeNs);
+	await action(u, { op: "remove", peerId: link.peerId });
+	await refused(revoked.response, 401, "unauthorized");
+	await unread(post(watch(link, cursor), auth(link)));
+	assert.deepEqual(scheduled.mock.calls.map(c => c.arguments[1]), [25_000, 25_000, 25_000]);
+	for (const timer of scheduled.mock.calls) assert.ok(cleared.mock.calls.some(c => c.arguments[0] === timer.result));
+	scheduled.mock.restore();
+	cleared.mock.restore();
+});
+
+test("pending watch rechecks the persisted host pin, connector pin and bearer before sending an edit", async t => {
+	for (const pin of ["host", "connector", "token"] as const) {
+		const u = user(), { link, cursor } = await pairedHost(u, "lesson");
+		const held = await hold(t, link, cursor);
+		if (pin === "host") writeFileSync(join(u.data, ".learning-archives", "origin.json"), JSON.stringify({ originId: randomUUID() }));
+		else {
+			const registry = JSON.parse(readFileSync(u.registry, "utf8"));
+			if (pin === "connector") registry.peers[0].remoteOriginId = randomUUID();
+			else registry.peers[0].tokenHash = digest(randomUUID());
+			writeFileSync(u.registry, JSON.stringify(registry));
+		}
+		runAs(u, () => chatStore.renameChat("lesson", "PRIVATE_after_replacement"));
+		if (pin === "token") await refused(held.response, 401, "unauthorized");
+		else await refused(held.response, 409, "origin_mismatch");
+	}
+});
+
+test("a grant retains 256 unique offer hints, then falls back to full reconciliation", async () => {
+	const { signalWatch } = watches;
+	const u = user(), link = await issue(u), owner = runAs(u, workspaceOwner);
+	const offers = Array.from({ length: 257 }, (_, i) => invitation(`bulk-${i}`));
+	for (const row of offers) save(u, row.chatId);
+	await action(u, { op: "autoAccept", peerId: link.peerId, autoAccept: "all" });
+	const { originId, accepted } = await exchange(link, { offers });
+	assert.equal(accepted.length, 257);
+	const cursor = await changed(poll(link), originId, null);
+	const ids = accepted.slice(0, 256);
+	signalWatch(owner, link.peerId, new Set(ids));
+	signalWatch(owner, link.peerId, new Set([ids[0]!]));
+	const bounded = await changed(poll(link, cursor), originId, ids, cursor);
+	signalWatch(owner, link.peerId, new Set([accepted[256]!]));
+	await changed(poll(link, cursor), originId, null, bounded);
+});
 
 test("only exact hosted POST has a machine gate; no IdP, session fallback or ambient identity", async () => {
 	const u = user(), link = await issue(u);

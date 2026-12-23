@@ -12,18 +12,17 @@ import {ensureSyncOrigin,readOrigin} from '../learning-archives/origin.ts';
 import {branchKey} from '../learning-archives/receipts.ts';
 import {selection} from '../learning-archives/selection.ts';
 import {failure,requireSync} from './errors.ts';
+import {indexSyncPeers} from './signals.ts';
 
 interface Activity {key:string;peerId:string;offerId?:string;chatId?:string;controller:AbortController}
 interface Registry {
 	writers:Map<string,Promise<void>>;
 	grants:Map<string,Map<string,string>>;
-	connectors:Map<string,string[]>;
 	active:Set<Activity>;
 	deleted:Map<string,Set<string>>;
 }
 const shared=process as typeof process & {__lhSyncState?:Registry};
-const registry:Registry=shared.__lhSyncState??={writers:new Map(),grants:new Map(),connectors:new Map(),active:new Set(),deleted:new Map()};
-export const connectors=registry.connectors;
+const registry:Registry=shared.__lhSyncState??={writers:new Map(),grants:new Map(),active:new Set(),deleted:new Map()};
 
 export function activity(peerId:string,share?:Share) {
 	const item:Activity={key:owner(),peerId,offerId:share?.offerId,chatId:share?.chatId,controller:new AbortController()};
@@ -34,22 +33,21 @@ function cancel(matches:(item:Activity)=>boolean) {
 	const key=owner();
 	for(const item of registry.active)if(item.key===key&&matches(item))item.controller.abort();
 }
-function index(list:Peer[]) {
+function index(list:Peer[],published=false) {
 	const key=owner();
 	for(const [hash,entries] of registry.grants) {
 		entries.delete(key);
 		if(!entries.size)registry.grants.delete(hash);
 	}
-	const enabled:string[]=[];
 	for(const p of list) {
 		if(p.role==='host') {
 			let entries=registry.grants.get(p.tokenHash);
 			if(!entries)registry.grants.set(p.tokenHash,entries=new Map());
 			entries.set(key,p.id);
-		} else if(p.automatic!=='off')enabled.push(p.id);
+		}
 	}
-	if(enabled.length)connectors.set(key,enabled);else connectors.delete(key);
 	cancel(a=>!list.some(p=>p.id===a.peerId&&(!a.offerId||p.shares.some(s=>s.offerId===a.offerId&&s.state==='accepted'))));
+	indexSyncPeers(list,published);
 }
 export function grantFor(token:string) {
 	const entries=registry.grants.get(digest(token));
@@ -84,6 +82,9 @@ export function end(s:Share,state:'conflict'|'stopped') {
 export function findPeer(list:Peer[],id:string) {
 	const p=list.find(p=>p.id===id);requireSync(p,'not_found');return p;
 }
+export function connector(list:Peer[],id:string) {
+	const p=findPeer(list,id);requireSync(p.role==='connector','forbidden');return p;
+}
 export function outbound(p:Peer) {return p.role==='host'?'pull':'push';}
 export function envelope(p:Peer,originId:string) {
 	const offers=[],accepted=[],closed=[],acks=[];
@@ -103,7 +104,7 @@ export async function save(list:Peer[]) {
 		const origin=await localOrigin();
 		for(const p of list)envelope(p,origin);
 	}
-	await writePeers(list);index(list);
+	await writePeers(list);index(list,true);
 }
 export async function current() {
 	const list=await readPeers();

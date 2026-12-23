@@ -16,6 +16,18 @@ export function fields(value:unknown,...keys:string[]):asserts value is Record<s
 	requireSync(object(value)&&Object.keys(value).length===keys.length&&keys.every(k=>Object.hasOwn(value,k)));
 }
 export function id(value:unknown):value is string {return typeof value==='string'&&uuid.test(value);}
+export interface WatchRequest {v:1;op:'watch';originId:string;cursor:string|null}
+export interface WatchReply {v:1;op:'watch';originId:string;cursor:string;offerIds:string[]|null}
+export function watchBody(value:unknown):asserts value is WatchRequest {
+	fields(value,'v','op','originId','cursor');
+	requireSync(value.v===1&&value.op==='watch'&&id(value.originId)&&(value.cursor===null||id(value.cursor)));
+}
+export function watchReply(value:unknown):asserts value is WatchReply {
+	fields(value,'v','op','originId','cursor','offerIds');
+	const {offerIds}=value;
+	requireSync(value.v===1&&value.op==='watch'&&id(value.originId)&&id(value.cursor));
+	requireSync(offerIds===null||Array.isArray(offerIds)&&offerIds.length<=256&&offerIds.every(id)&&new Set(offerIds).size===offerIds.length);
+}
 export function decimal(value:string|null) {
 	requireSync(value!==null&&/^(0|[1-9]\d*)$/.test(value)&&Number.isSafeInteger(Number(value)));
 	return Number(value);

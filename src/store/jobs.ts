@@ -18,6 +18,7 @@ import type { JobStore } from "../core/ports.ts";
 import type { CreateJobInit, JobPatch } from "../core/ports.ts";
 import type { JobRecord } from "../core/contracts.ts";
 import { removeLeftoverTemps, writeFileAtomicSync } from "./atomic-write.ts";
+import { sessionChanged } from "./session-changes.ts";
 
 
 function jobFile(id: string): string {
@@ -81,6 +82,7 @@ function updateJob(id: string, patch: JobPatch): JobRecord | null {
 	if (!record) return null;
 	const next: JobRecord = { ...record, ...patch, updatedAt: patch.updatedAt ?? new Date().toISOString() };
 	writeJob(next);
+	if (next.status !== "running" || next.result !== undefined) sessionChanged({ kind: "saved", chatId: next.chatId });
 	// EVERY write, not just status flips: progress-line updates must reach
 	// the dispatch cards (the view debounces the fetch bursts). A missing id
 	// wrote nothing and stays silent.
@@ -126,7 +128,10 @@ function deleteJobsForChat(chatId: string): number {
 	}
 	// Only when something actually died — a zero-file delete wrote nothing
 	// (the endTurn present-entry law).
-	if (removed > 0) emit("jobs-changed", { chatId });
+	if (removed > 0) {
+		sessionChanged({ kind: "saved", chatId });
+		emit("jobs-changed", { chatId });
+	}
 	return removed;
 }
 

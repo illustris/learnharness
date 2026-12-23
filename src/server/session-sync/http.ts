@@ -1,10 +1,11 @@
 import {createReadStream} from 'node:fs';
 import {Readable} from 'node:stream';
 import {runAs} from '../../core/user-context.ts';
+import {withWorkspaceUse} from '../../core/workspace-use.ts';
 import {object} from '../../store/learning-archives/json.ts';
 import {owner} from '../../store/learning-archives/paths.ts';
 import {bound,limits} from '../../store/learning-archives/records.ts';
-import {hashPattern} from '../../store/session-sync.ts';
+import {hashPattern,permits} from '../../store/session-sync.ts';
 import {apiRequestRefusal} from '../desktop-access.ts';
 import {hostedConfig} from '../hosted-config.ts';
 import {jsonBody} from '../learning-archives/http.ts';
@@ -13,8 +14,9 @@ import {ensureRecovered} from '../learning-archives/recovery.ts';
 import {appendUploadChunk} from '../learning-archives/uploads.ts';
 import {checkTransfer,freeze,receive,stageUpload,type Transfer} from './archive.ts';
 import {failure,requireSync,safeFailure} from './errors.ts';
-import {decimal,exchangeBody,fields,id,merge} from './protocol.ts';
-import {activity,authorize,checkGrant,envelope,grantFor,localOrigin,queueAutomaticOffers,update} from './state.ts';
+import {decimal,exchangeBody,fields,id,merge,watchBody,type WatchRequest} from './protocol.ts';
+import {activity,authorize,checkGrant,current,envelope,grantFor,localOrigin,locked,queueAutomaticOffers,update} from './state.ts';
+import {waitForChange} from './watch.ts';
 
 export async function syncResponse(fn:()=>Promise<Response>) {
 	let response:Response;
@@ -101,6 +103,38 @@ async function pull(ref:Transfer,request:Request) {
 		'Content-Type':'application/zip','Content-Length':String(frozen.size),'X-LH-Delivery':frozen.deliveryId,'X-LH-Revision':frozen.revision,
 	}});
 }
+async function watch(body:WatchRequest,peerId:string,token:string,signal:AbortSignal) {
+	const key=owner();
+	async function authorized() {
+		const peer=(await current()).find(p=>p.id===peerId);
+		const originId=await localOrigin();
+		checkGrant(peer,token);
+		requireSync('user:'+grantFor(token)?.tag===key&&owner()===key,'unauthorized');
+		requireSync(peer.remoteOriginId===body.originId&&originId!==body.originId,'origin_mismatch');
+		return {peer,originId};
+	}
+	// Register under the writer, but release both writer and lease before sleeping.
+	const {pending,originId}=await locked(()=>withWorkspaceUse(async()=>{
+		const {originId}=await authorized();
+		return {pending:waitForChange(key,peerId,body.cursor,signal),originId};
+	}));
+	const snapshot=await pending;
+	if(signal.aborted)return new Response(null,{status:204});
+	return locked(()=>withWorkspaceUse(async()=>{
+		const now=await authorized();
+		requireSync(originId===now.originId,'origin_mismatch');
+		if(!snapshot||signal.aborted)return new Response(null,{status:204});
+		let {offerIds}=snapshot;
+		if(offerIds?.length) {
+			const wanted=new Set(offerIds);
+			offerIds=[];
+			if(permits(now.peer.allow,'pull'))for(const s of now.peer.shares) {
+				if(s.state==='accepted'&&s.present&&wanted.has(s.offerId))offerIds.push(s.offerId);
+			}
+		}
+		return Response.json({v:1,op:'watch',originId,cursor:snapshot.cursor,offerIds});
+	}));
+}
 export function sessionSyncExchange(request:Request):Promise<Response> {
 	return syncResponse(async()=>{
 		const url=new URL(request.url);
@@ -116,6 +150,10 @@ export function sessionSyncExchange(request:Request):Promise<Response> {
 			if(type==='application/octet-stream')return push(request,peerId,token);
 			requireSync(type==='application/json');
 			const body=await jsonBody(request);
+			if(object(body)&&body.op==='watch') {
+				watchBody(body);
+				return watch(body,peerId,token,request.signal);
+			}
 			if(object(body)&&body.op==='pull') {
 				fields(body,'v','op','offerId','originId');
 				requireSync(body.v===1&&id(body.offerId)&&id(body.originId));

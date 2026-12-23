@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { on, once } from "node:events";
+import { EventEmitter, on, once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
@@ -15,6 +15,7 @@ import type { ChatRecord } from "../src/core/contracts/chat.ts";
 import type { SyncDirection, SyncStatus } from "../src/core/session-sync.ts";
 import type { RequestUser as User } from "../src/core/user-context.ts";
 import type { Exchange } from "../src/server/session-sync/protocol.ts";
+import { completedWithin } from "./completion.ts";
 
 // Config captures the root on import, and the route barrel initializes stores.
 const root = mkdtempSync(join(tmpdir(), "lh-sync-nat-"));
@@ -46,7 +47,9 @@ const { userPaths } = await import("../config.ts");
 const { runAs, setRequestUserForTests } = await import("../src/server/request-user.ts");
 const { newUserMessage } = await import("../src/core/native-messages.ts");
 const { chatStore } = await import("../src/store/chats.ts");
+const { graphStore } = await import("../src/store/graph.ts");
 const { branchKey } = await import("../src/server/learning-archives/receipts.ts");
+const { locked } = await import("../src/server/session-sync/state.ts");
 const { proxy } = await import("../proxy.ts");
 const { POST: machine } = await import("../app/api/session-sync/route.ts");
 const { GET, POST } = await import("../app/api/session-sync/peers/route.ts");
@@ -93,17 +96,24 @@ test("an outbound-only connector exchanges consent and selected native histories
 	const grants = new Map<string, string>();
 	const sent = new Map<string, Exchange>(), replies = new Map<string, Exchange>();
 	const archives: string[] = [];
+	const wire = new EventEmitter();
+	const inflight = new Set<Promise<void>>();
+	let automaticName: string | undefined;
+	let waiting = false;
 	let loseFinalAck = false;
 	let requests = 0;
 	async function relay(req: IncomingMessage, res: ServerResponse) {
 		requests++;
 		const name = grants.get(req.headers.authorization ?? "");
 		assert.ok(name && req.method === "POST" && req.url === "/api/session-sync");
+		if (automaticName) assert.equal(name, automaticName, "an unrelated Off connector dialled during automatic sync");
 		assert.ok(!req.headers.cookie && !req.headers["x-lh-workspace"] && !req.headers["x-lh-user"]);
+		const socket = new AbortController();
+		res.once("close", () => { if (!res.writableFinished) socket.abort(); });
 		const bytes = await buffer(req);
 		const headers = new Headers();
 		for (const [key, value] of Object.entries(req.headers)) if (typeof value === "string") headers.set(key, value);
-		const request = new NextRequest(origin + req.url, { method: "POST", headers, body: new Uint8Array(bytes) });
+		const request = new NextRequest(origin + req.url, { method: "POST", headers, body: new Uint8Array(bytes), signal: socket.signal });
 		const gate = await proxy(request);
 		assert.equal(gate.headers.get("x-middleware-next"), "1");
 		assert.ok(gate.headers.get("x-middleware-request-authorization") === req.headers.authorization);
@@ -111,18 +121,48 @@ test("an outbound-only connector exchanges consent and selected native histories
 		if (push) archives.push(`${name}:push`);
 		else assert.ok(!bytes.includes("lhs1_") && !bytes.includes("private transcript") && !bytes.includes("Never offered"));
 		const control = push ? undefined : JSON.parse(bytes.toString());
-		const response = await machine(request);
-		const body = Buffer.from(await response.arrayBuffer());
-		if (response.headers.get("content-type") === "application/zip") archives.push(`${name}:pull`);
-		if (control?.op === "exchange") {
-			assert.ok(!body.includes("lhs1_") && !body.includes("private transcript"));
-			sent.set(name, control);
-			replies.set(name, JSON.parse(body.toString()));
+		if (control?.op === "watch" && control.cursor) {
+			// As in the route fixture, an abort listener after JSON consumption
+			// identifies an admitted long poll, not an immediate stale cursor reply.
+			const attach = request.signal.addEventListener.bind(request.signal);
+			t.mock.method(request.signal, "addEventListener", (...args: Parameters<AbortSignal["addEventListener"]>) => {
+				attach(...args);
+				if (args[0] === "abort" && request.bodyUsed && !request.body?.locked) {
+					waiting = true;
+					wire.emit("renewal");
+				}
+			});
 		}
-		if (loseFinalAck && push && response.ok && JSON.parse(body.toString()).received) {
-			loseFinalAck = false;
-			res.destroy(); // The journal and received ID were durable before the socket went away.
-			return;
+		const response = await machine(request);
+		if (control?.op === "watch") waiting = false;
+		if (socket.signal.aborted) return;
+		const body = Buffer.from(await response.arrayBuffer());
+		if (response.headers.get("content-type") === "application/zip") {
+			archives.push(`${name}:pull`);
+			wire.emit("pull", response.headers.get("x-lh-delivery"));
+		} else {
+			assert.ok(!body.includes("lhs1_") && !body.includes("private transcript"));
+			if (control?.op === "exchange" && response.ok) {
+				const reply: Exchange = JSON.parse(body.toString());
+				sent.set(name, control);
+				replies.set(name, reply);
+				wire.emit("exchange");
+				for (const { chatId } of control.offers) wire.emit(`offer:${chatId}`);
+				for (const { reason, offerId } of reply.closed) wire.emit(`${reason}:${offerId}`);
+			} else if (control?.op === "watch" && response.status === 200) {
+				const { offerIds } = JSON.parse(body.toString());
+				if (control.cursor === null) assert.equal(offerIds, null);
+				if (offerIds?.length === 1) wire.emit(`hint:${offerIds[0]}`);
+			} else if (control?.op === "pull" && response.status === 204) {
+				wire.emit(`clean:${control.offerId}`);
+			} else if (push && response.ok && JSON.parse(body.toString()).received) {
+				if (loseFinalAck) {
+					loseFinalAck = false;
+					res.destroy(); // The journal and received ID were durable before the socket went away.
+					return;
+				}
+				wire.emit("push");
+			}
 		}
 		res.writeHead(response.status, Object.fromEntries(response.headers));
 		res.end(body);
@@ -132,21 +172,29 @@ test("an outbound-only connector exchanges consent and selected native histories
 		cert: readFileSync(new URL("./fixtures/security-tls/cert.pem", import.meta.url)),
 		key: readFileSync(new URL("./fixtures/security-tls/key.pem", import.meta.url)),
 	}, (req, res) => {
-		void relay(req, res).catch(error => { relayError = error; res.destroy(); });
+		const done = relay(req, res).catch(error => { relayError = error; res.destroy(); });
+		inflight.add(done);
+		void done.finally(() => inflight.delete(done));
 	});
 	server.listen(0, "127.0.0.1");
 	await once(server, "listening");
 	const origin = `https://research.invalid:${(server.address() as AddressInfo).port}`;
 	const child = fork(new URL("./fixtures/session-sync-connector.ts", import.meta.url), [origin], {
-		execArgv: ["--import", "tsx"], timeout: 45_000, stdio: ["ignore", "ignore", "ignore", "ipc"],
+		execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "ignore", "ipc"],
 		env: { PATH: process.env.PATH, HOME: localRoot, NODE_ENV: "test", LH_DATA_DIR: localRoot, LH_AUTH_FILE: join(localRoot, "auth.json") },
 	});
+	// Bound a wedged real child without keeping the test alive after it exits.
+	const watchdog = setTimeout(() => child.kill(), 45_000).unref();
+	child.once("exit", () => clearTimeout(watchdog));
 	const messages = on(child, "message", { close: ["exit"] });
 	t.after(async () => {
 		if (child.connected) child.disconnect();
 		if (child.exitCode === null && !child.signalCode) await once(child, "exit");
 		server.close();
+		server.closeAllConnections();
 		await once(server, "close");
+		await completedWithin(Promise.all(inflight), "relay disconnects", 5000);
+		if (relayError) throw relayError;
 	});
 	async function next() {
 		const event = await messages.next();
@@ -155,9 +203,12 @@ test("an outbound-only connector exchanges consent and selected native histories
 		return event.value[0];
 	}
 	assert.ok(await next() === "ready");
+	function command(message: object) {
+		child.send(message);
+		return next();
+	}
 	async function local(action?: object, expected = 200): Promise<SyncStatus> {
-		child.send({ action });
-		const { status, body } = await next();
+		const { status, body } = await command({ action });
 		assert.equal(status, expected);
 		assert.equal(expected === 200 ? body.canHost : body.code, expected === 200 ? false : "forbidden");
 		return body;
@@ -258,7 +309,7 @@ test("an outbound-only connector exchanges consent and selected native histories
 	const pulled = readLocal(a.id);
 	assert.deepEqual(pulled.messages, appended);
 	const title = "Renamed on Local";
-	writeFileSync(localFile(a.id), JSON.stringify({ ...pulled, title }));
+	await command({ op: "rename", id: a.id, title });
 	assert.equal(readLocal(a.id).updatedAt, pulled.updatedAt);
 	await run(linkA, "push", "push");
 	const advanced = runAs(alpha, () => chatStore.getChat(a.id)!);
@@ -323,4 +374,118 @@ test("an outbound-only connector exchanges consent and selected native histories
 	assert.deepEqual(readLocal(receivedLesson.id).messages, receivedLesson.messages);
 	assert.equal(peer(await host(beta), pull.name).shares.find(s => s.chatId === receivedLesson.id)?.state, "accepted");
 	await run(pull, "pull");
+
+	// From here on there is no Run, browser or status poll driving the link.
+	// Offer automatically only from a fresh owner, never from the connector
+	// containing the unrelated manual fixture sessions.
+	for (const { peerId } of [linkB, push, pull]) await local({ op: "automatic", peerId, automatic: "off" });
+	const live = owner();
+	const { peerId, hostId, name } = await pair(live, "Live", "both");
+	await host(live, { op: "autoOffer", peerId: hostId, enabled: true });
+	await local({ op: "autoAccept", peerId, autoAccept: "new" });
+	const priorFiles = readdirSync(join(localRoot, "chats"));
+	const firstZip = archives.length;
+	automaticName = name;
+	const settled = () => command({ op: "settled", peerId });
+	async function armed() {
+		if (!waiting) await completedWithin(once(wire, "renewal"), "pinned long poll", 5000);
+		// Drain its short admission lease before a synchronous store mutation.
+		await runAs(live, () => locked(async () => assert.ok(waiting)));
+	}
+	await completedWithin(Promise.all([once(wire, "exchange"), command({ op: "boot" })]).then(settled), "automatic catch-up", 5000);
+	await armed();
+
+	// Subscribe before the write. The TLS hop identifies the relevant run;
+	// its completion in the child also fences publication, ACK and reverse push.
+	const imported = ["record-changed", "workspace-imported"];
+	async function observe<T>(label: string, event: string, commit: () => T, publications: string[] = []) {
+		const start = performance.now();
+		const result = await completedWithin((async () => {
+			const [[delivery], value] = await Promise.all([once(wire, event), commit()]);
+			assert.deepEqual(await settled(), publications, label);
+			if (event === "pull") assert.ok(sent.get(name)?.acks.some(ack => ack.received === delivery), "unacknowledged download");
+			return value;
+		})(), label, 5000);
+		const ms = performance.now() - start;
+		assert.ok(ms < 5000, label);
+		t.diagnostic(`${label}: ${Math.round(ms)} ms`);
+		return result;
+	}
+	const newLesson = (title: string) => runAs(live, () => {
+		const { id } = chatStore.createChat(title);
+		chatStore.saveMessages(id, [newUserMessage("Teach pairs")]);
+		return chatStore.getChat(id)!;
+	});
+	const lesson = await observe("auto-offer and auto-accept", "pull", () => newLesson("Live pairs"), imported);
+	const { id } = lesson;
+	const liveOffer = replies.get(name)!.offers.find(o => o.chatId === id)!.offerId;
+	assert.deepEqual(sent.get(name)!.accepted, [liveOffer]);
+	assert.deepEqual(readLocal(id).messages, lesson.messages);
+	const continuation = newUserMessage("How many in two pairs?");
+	const history = [...lesson.messages, continuation];
+	// Two changes during reconnect legitimately return a full hint; test
+	// the targeted append only after the offer's cursor is acknowledged.
+	await armed();
+	await observe("host append", "pull", () => {
+		const hint = once(wire, `hint:${liveOffer}`);
+		runAs(live, () => chatStore.saveMessages(id, history));
+		return hint;
+	}, imported);
+	const copy = readLocal(id);
+	assert.deepEqual(copy.messages, history);
+	const revised = "Renamed behind NAT";
+	await observe("connector rename", "push", () => command({ op: "rename", id, title: revised }));
+	assert.equal(readLocal(id).updatedAt, copy.updatedAt);
+	const hosted = (chatId: string) => runAs(live, () => chatStore.getChat(chatId)!);
+	assert.equal(hosted(id).title, revised);
+	assert.deepEqual(hosted(id).messages, history);
+
+	const manual: string = await command({ op: "create", title: "Only by invitation" });
+	const notes = [newUserMessage("Invitation only")];
+	await command({ op: "save", id: manual, messages: notes });
+	await observe("manual invitation", `offer:${manual}`, () => local({ op: "offer", peerId, chatIds: [manual] }));
+	const offerId = sent.get(name)!.offers.find(o => o.chatId === manual)!.offerId;
+	assert.ok(!replies.get(name)!.accepted.includes(offerId));
+	assert.deepEqual(ids(live), [id]);
+	await observe("manual acceptance", "push", () => host(live, { op: "accept", peerId: hostId, offerId, present: false }));
+	assert.deepEqual(hosted(manual).messages, notes);
+	await observe("host stop", `stopped:${offerId}`, () => host(live, { op: "stop", peerId: hostId, offerId }));
+	await command({ op: "save", id: manual, messages: [...notes, newUserMessage("Local after stop")] });
+
+	const node = { id: "n_pair", name: "Pair", statement: "A pair has two members", aliases: [],
+		createdAt: lesson.createdAt, provenance: [{ chatId: id, messageId: continuation.id }] };
+	const beforeGraph = readLocal(id);
+	await observe("graph only", "pull", () => runAs(live, () => graphStore.appendNode(node)), ["workspace-imported"]);
+	assert.deepEqual(await command({ op: "nodes" }), [node]);
+	assert.deepEqual(readLocal(id), beforeGraph);
+	// A real identical title save must exercise both directions but send no ZIP.
+	await observe("clean comparison", `clean:${liveOffer}`, () => command({ op: "rename", id, title: revised }));
+	assert.deepEqual(archives.slice(firstZip), ["Live:pull", "Live:pull", "Live:push", "Live:push", "Live:pull"]);
+
+	const left = [...history, newUserMessage("Local branch")], right = [...history, newUserMessage("Hosted branch")];
+	await observe("divergent edits", `conflict:${liveOffer}`, () => {
+		const saving = command({ op: "save", id, messages: left });
+		runAs(live, () => chatStore.saveMessages(id, right));
+		return saving;
+	});
+	// Another discovery and transfer must not reopen the stopped or divergent pair.
+	const fresh = await observe("post-conflict discovery", "pull", () => newLesson("After conflict"), imported);
+	assert.deepEqual(readLocal(fresh.id).messages, fresh.messages);
+	assert.deepEqual(readLocal(id).messages, left);
+	assert.deepEqual(hosted(id).messages, right);
+	assert.deepEqual(hosted(manual).messages, notes);
+	assert.deepEqual(archives.slice(firstZip + 5), ["Live:pull", "Live:pull"]);
+	assert.deepEqual(ids(live), [id, manual, fresh.id].sort());
+	assert.deepEqual(ids(alpha), [a.id, sentLesson.id].sort());
+	assert.deepEqual(ids(beta), [d.id, receivedLesson.id].sort());
+	assert.deepEqual(readdirSync(join(localRoot, "chats")).sort(), [...priorFiles, `${id}.json`, `${manual}.json`, `${fresh.id}.json`].sort());
+	await armed();
+	const stopped = await local({ op: "automatic", peerId, automatic: "off" });
+	await completedWithin(Promise.all(inflight), "Off disconnecting the long poll", 5000);
+	assert.equal(waiting, false);
+	for (const status of [stopped, await host(live)]) {
+		assert.deepEqual(peer(status, name).shares.map(s => [s.chatId, s.state]), [
+			[id, "conflict"], [manual, "stopped"], [fresh.id, "accepted"],
+		]);
+	}
 });

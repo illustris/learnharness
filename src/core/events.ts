@@ -28,7 +28,9 @@ export interface ServerEvents {
 	/** Source inventory, display names, or organizational folders changed. */
 	"sources-changed": Record<string, never>;
 	/** A committed workspace import. Re-read durable state, never reload the window. */
-	"workspace-imported": { sections: ImportSettingsSection[] };
+	"workspace-imported": { sections: ImportSettingsSection[]; sync?: true };
+	/** Local link status or invitations changed. Fetch the owner's current controls. */
+	"session-sync-changed": Record<string, never>;
 	/** Web subscription state changed. No account or credential data on the bus. */
 	"subscriptions-changed": Record<string, never>;
 	/** A chat's record changed WITHOUT a turn (the silent dismissal write).
@@ -62,6 +64,7 @@ export const SERVER_EVENT_TYPES = [
 	"chats-changed",
 	"sources-changed",
 	"workspace-imported",
+	"session-sync-changed",
 	"subscriptions-changed",
 	"record-changed",
 	"compaction-changed",

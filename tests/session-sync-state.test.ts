@@ -26,6 +26,7 @@ after(() => {
 
 // Config captures the data root at module load; static imports would use the real workspace.
 const { userPaths } = await import("../config.ts");
+const { subscribe } = await import("../src/core/event-bus.ts");
 const { runAs, userDirectoryName } = await import("../src/core/user-context.ts");
 const { claimWorkspaceUse, withWorkspaceUse } = await import("../src/core/workspace-use.ts");
 const { archiveDir } = await import("../src/store/learning-archives/paths.ts");
@@ -33,7 +34,9 @@ const { ArchiveError, digest, uuid } = await import("../src/store/learning-archi
 const { readPeers, writePeers } = await import("../src/store/session-sync.ts");
 const { ensureSyncOrigin, readOrigin } = await import("../src/server/learning-archives/origin.ts");
 const { branchKey } = await import("../src/server/learning-archives/receipts.ts");
-const { accept, authorize, grantFor, issue, loadOwner, offer, peers, remove, setAutoOffer, stop } = await import("../src/server/session-sync/state.ts");
+const { accept, authorize, grantFor, issue, loadOwner, offer, peers, remove, setAutoOffer, stop, update } = await import("../src/server/session-sync/state.ts");
+const { installAutomaticSink, routeMutation, mergeHints } = await import("../src/server/session-sync/signals.ts");
+const { sessionChanged } = await import("../src/store/session-changes.ts");
 const { deleteIdleChatRecord } = await import("../src/server/chats.ts");
 const { stores } = await import("../src/server/stores.ts");
 const { folderDeletionScope } = await import("../src/core/index.ts");
@@ -305,3 +308,100 @@ test("restart stops missing and reincarnated sessions but keeps renamed sessions
 	assert.equal(unchanged?.state, "offered");
 	assert.equal(unchanged?.title, "Initial title");
 }));
+
+test("only settled changes for this owner and direction wake an indexed link", async () => {
+	const a = { sub: "unsafe/" + randomUUID() }, b = user();
+	const id = randomUUID(), offerId = randomUUID();
+	const wakes: unknown[] = [], modes: unknown[] = [];
+	installAutomaticSink({
+		configure: (...args) => modes.push(args),
+		wake: (owner, peer, hint) => wakes.push([owner, peer, hint && [...hint]]),
+	});
+	for (const account of [a, b]) await runAs(account, async () => {
+		await ensureSyncOrigin();
+		const record = chat("shared");
+		save(record);
+		await update(list => list.push({
+			id, name: "phone", role: "connector", allow: "both", automatic: "both", autoOffer: true,
+			origin: "https://research.invalid", token: "lhs1_" + "A".repeat(43), remoteOriginId: randomUUID(),
+			shares: [{ offerId, chatId: record.id, title: record.title, source: "connector", state: "accepted",
+				present: true, identity: branchKey(record) }],
+		}));
+		await loadOwner();
+		await update(([p]) => { p!.lastRunAt = at; p!.shares[0]!.lastError = "workspace_busy"; });
+		await assert.rejects(update(([p]) => { p!.autoOffer = false; throw Error("rollback"); }));
+	});
+	assert.equal(modes.length, 2);
+	const saved = () => sessionChanged({ kind: "saved", chatId: "shared" });
+	saved();
+	routeMutation({ kind: "graph" });
+	assert.deepEqual(wakes, []);
+	await runAs(a, async () => {
+		saved();
+		sessionChanged({ kind: "saved", chatId: "private" });
+		sessionChanged({ kind: "created", chatId: "private" });
+		sessionChanged({ kind: "graph" });
+		const key = "user:" + userDirectoryName(a.sub);
+		assert.deepEqual(wakes.splice(0), [[key, id, [offerId]], [key, id, []], [key, id, null]]);
+		await update(([p]) => { if (p?.role === "connector") p.automatic = "pull"; });
+		saved();
+		sessionChanged({ kind: "graph" });
+		await stop(id, offerId);
+		sessionChanged({ kind: "created", chatId: "shared" });
+		assert.deepEqual(wakes.splice(0), [[key, id, []]]);
+		await update(([p]) => { if (p?.role === "connector") p.automatic = "off"; });
+		await setAutoOffer(id, false);
+		await remove(id);
+		saved();
+	});
+	runAs(b, saved);
+	assert.deepEqual(wakes, [["user:" + b.sub, id, [offerId]]]);
+});
+
+test("only visible durable transitions invalidate the owner's browser status", async t => {
+	const owner = { sub: "issuer/" + randomUUID() }, events: unknown[] = [], other: unknown[] = [];
+	t.after(runAs(owner, () => subscribe(event => events.push(event))));
+	t.after(runAs(user(), () => subscribe(event => other.push(event))));
+	await runAs(owner, async () => {
+		const id = randomUUID();
+		await ensureSyncOrigin();
+		await writePeers([{ role: "host", id, allow: "both", tokenHash: digest(randomUUID()), name: "Laptop", shares: [] }]);
+		await loadOwner();
+		await update(([p]) => { p!.remoteOriginId = randomUUID(); });
+		await assert.rejects(offer(id, ["missing"]), { code: "not_found" });
+		assert.deepEqual(events, []);
+		const expectChange = () => assert.deepEqual(events.splice(0), [{ type: "session-sync-changed" }]);
+		const incoming = chat("pending");
+		const offerId = randomUUID();
+		await update(([p]) => p!.shares.push({ offerId, chatId: incoming.id, state: "offered", present: false,
+			title: incoming.title, source: "connector", identity: branchKey(incoming) }));
+		expectChange();
+		save(incoming);
+		await loadOwner();
+		expectChange();
+		await accept(id, offerId, true);
+		expectChange();
+		await update(([p]) => { p!.shares[0]!.lastError = "archive_capacity"; });
+		expectChange();
+		await update(([p]) => { p!.lastRunAt = at; p!.lastResult = { pushed: 0, pulled: 0, unchanged: 0, conflicts: 0, failed: 1 }; });
+		expectChange();
+		await loadOwner();
+		await update(([p]) => { p!.lastRunAt = at; p!.shares[0]!.lastError = "archive_capacity"; });
+		assert.deepEqual(events, []);
+		await stop(id, offerId);
+		expectChange();
+		await remove(id);
+		expectChange();
+		await loadOwner();
+		assert.deepEqual(events, []);
+	});
+	assert.deepEqual(other, []);
+});
+test("hint batches deduplicate, then saturate at 257 offers", () => {
+	const ids = new Set(Array.from({ length: 256 }, () => randomUUID()));
+	const batch = mergeHints(new Set(), ids);
+	assert.deepEqual(mergeHints(batch, ids), ids);
+	assert.equal(mergeHints(batch, new Set([randomUUID()])), null);
+	assert.equal(mergeHints(null, ids), null);
+	assert.equal(mergeHints(new Set(), null), null);
+});

@@ -22,6 +22,7 @@ import type { LhMessage } from "../core/native-messages.ts";
 import { activeProblemOf, danglingQuestionOf } from "../core/native-messages.ts";
 import { phaseAt3Lh } from "../core/phases.ts";
 import { removeLeftoverTemps, writeFileAtomicSync } from "./atomic-write.ts";
+import { sessionChanged } from "./session-changes.ts";
 
 function chatFile(id: string, directory = userPaths().chats): string {
 	if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error(`Invalid chat id: ${id}`);
@@ -50,7 +51,7 @@ function createChat(title: string, kind?: "practice"): ChatRecord {
 		...(kind === "practice" ? { kind: "practice" as const } : {}),
 	};
 	fs.mkdirSync(userPaths().chats, { recursive: true });
-	writeChat(record);
+	writeChat(record, false, "created");
 	emit("chats-changed", {});
 	return { ...record, version: CURRENT_CHAT_VERSION }; // the in-memory twin of what landed on disk
 }
@@ -66,10 +67,11 @@ function publicChat(record: StoredChatWithSideResume): StoredChatRecord {
 }
 // Ordinary saves keep the Windows in-place fallback even if they carry a
 // resume reference forward. Native input, settlement and reference barriers do not.
-function writeChat(record: StoredChatWithSideResume, requireAtomic = false): void {
+function writeChat(record: StoredChatWithSideResume, requireAtomic = false, change: "created" | "saved" | false = "saved"): void {
 	const version = record.archive ? ARCHIVED_CHAT_VERSION : CURRENT_CHAT_VERSION;
 	writeFileAtomicSync(chatFile(record.id), JSON.stringify({ ...record, version }, null, "\t"),
 		record.archive ? { mode: 0o600 } : { allowInPlaceFallback: !requireAtomic });
+	if (change) sessionChanged({ kind: change, chatId: record.id });
 }
 
 function isJsonObject(value: unknown): value is object {
@@ -290,7 +292,7 @@ function saveAntigravityResume(id: string, reference?: AntigravityResumeReferenc
 	}
 	// In particular, a Windows sharing violation must refuse native
 	// mutation rather than proceed after a non-atomic in-place cache clear.
-	writeChat(record, true);
+	writeChat(record, true, false);
 }
 
 /** A synchronous read/merge/write keeps concurrent worker and turn writes from losing snapshots. */
@@ -342,7 +344,7 @@ function saveSettings(id: string, settings: ChatSettings): void {
 	// A picker change does not mutate any native session or canonical prefix.
 	// The next native use must still prove the reference against its selection.
 	record.settings = settings;
-	writeChat(record);
+	writeChat(record, false, false);
 }
 
 /** Rename a session (the header's click-to-edit title, 2026-09-17). Like
@@ -368,6 +370,7 @@ function deleteChat(id: string): boolean {
 		assertWorkspaceWrite();
 		fs.unlinkSync(chatFile(id));
 		removeLeftoverTemps(chatFile(id));
+		sessionChanged({ kind: "deleted", chatId: id });
 		emit("chats-changed", {}); // only a real removal — the present-entry law
 		return true;
 	} catch {
@@ -422,7 +425,7 @@ function saveSideAntigravityResume(id: string, thread: SideChatThread, expected:
 		if (!validAntigravityResume(reference, stored.messages.length)) throw new Error("Invalid Antigravity resume reference");
 		stored.antigravityResume = { sessionId: reference.sessionId, messageCount: reference.messageCount, fingerprint: reference.fingerprint };
 	} else delete stored.antigravityResume;
-	writeChat(record, true);
+	writeChat(record, true, messages ? "saved" : false);
 }
 
 /** Synchronous compare-and-clear, with no intermediate event or scheduling. */
@@ -430,7 +433,7 @@ export function clearArchiveHold(record: ChatRecord, holdId: string): ChatRecord
 	if (!record.archive || record.archive.holdId !== holdId) throw new Error("Stale archive hold");
 	const { holdId: _hold, ...archive } = record.archive;
 	const released = { ...record, archive };
-	writeChat(released);
+	writeChat(released, false, false);
 	return released;
 }
 

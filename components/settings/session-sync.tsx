@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ChatListItem, SyncDirection, SyncPeerStatus, SyncShareStatus, SyncStatus } from "@/src/core";
+import { useNotifyHub, useServerResync } from "../server-events.tsx";
 import { SessionPicker } from "./session-picker.tsx";
 
 const api = "/api/session-sync/peers";
@@ -26,9 +27,10 @@ type Command =
 	| { op: "stop"; peerId: string; offerId: string };
 
 type Controls = { busy: boolean; send: (command: Command) => Promise<boolean> };
+type SyncResponse = SyncStatus | { error: string };
 
 // Only the control resource returns safe diagnostics. Never display native fetch or parser errors.
-async function request(signal: AbortSignal, command?: Command): Promise<SyncStatus | { error: string }> {
+async function request(signal: AbortSignal | undefined, command?: Command): Promise<SyncResponse> {
 	try {
 		const response = await fetch(api, {
 			cache: "no-store", signal,
@@ -71,7 +73,7 @@ function Pairing({ canHost, busy, send }: Controls & { canHost: boolean }) {
 			</label>
 			<button type="button" className={button} disabled={disabled} onClick={() => void pair("issue")}>Create token</button>
 		</div>}
-		<p className="text-muted-foreground">{canHost && "Or connect to another host. "}Use a trusted public HTTPS origin. Connecting starts automatic sync every 5 minutes in the allowed directions.</p>
+		<p className="text-muted-foreground">{canHost && "Or connect to another host. "}Use a trusted public HTTPS origin. Automatic sync sends or receives saved changes within seconds when both sides are available. Active sessions sync after work finishes.</p>
 		<div className="flex flex-wrap items-end gap-2">
 			<label className="min-w-0 flex-[1_1_12rem]">HTTPS origin
 				<input className={input} type="url" aria-label="HTTPS origin" placeholder="https://host.example" value={origin} onInput={e => setOrigin(e.currentTarget.value)} />
@@ -134,14 +136,15 @@ function Link({ peer, chats, busy, send }: Controls & { peer: SyncPeerStatus; ch
 	const reconnect = !host && ["peer_unauthorized", "origin_mismatch", "forbidden"].includes(peer.lastError ?? "");
 	return <div className="min-w-0 space-y-3">
 		<p>{host ? "Host" : "Connector"} · Grant: {(host ? hostLabels : connectorLabels)[peer.allow]}{peer.origin && <> · <bdi>{peer.origin}</bdi></>}</p>
-		{host ? <p className="text-muted-foreground">The connector must run to exchange invitations and changes.</p> : <>
-			<label className={row}>Automatic sync (every 5 minutes)
+		{host ? <p className="text-muted-foreground">The connector must be running to exchange invitations and saved changes.</p> : <>
+			<label className={row}>Automatic sync
 				<select aria-label="Automatic sync" className="rounded-sm border border-border bg-background p-1.5" value={peer.automatic ?? "off"} disabled={busy || reconnect}
 					onChange={e => void send({ op: "automatic", peerId: peer.id, automatic: e.target.value as SyncDirection | "off" })}>
 					<option value="off">Off</option>
 					{allowed.map(value => <option key={value} value={value}>{connectorLabels[value]}</option>)}
 				</select>
 			</label>
+			<p className="text-muted-foreground">Off is manual only. Automatic sync also checks every 5 minutes to catch missed changes or updates from older hosts.</p>
 			<div className={row}>
 				{allowed.map(direction => <button type="button" key={direction} className={button} disabled={busy || peer.running || reconnect}
 					onClick={() => void send({ op: "run", peerId: peer.id, direction })}>{direction === "both" ? "Sync both ways" : connectorLabels[direction]}</button>)}
@@ -197,6 +200,7 @@ function Link({ peer, chats, busy, send }: Controls & { peer: SyncPeerStatus; ch
 }
 
 function SyncPanel() {
+	const hub = useNotifyHub();
 	const [status, setStatus] = useState<Pick<SyncStatus, "canHost" | "peers">>();
 	const [chats, setChats] = useState<ChatListItem[] | null>([]);
 	const [active, setActive] = useState<string>();
@@ -206,7 +210,9 @@ function SyncPanel() {
 	const [readError, setReadError] = useState("");
 	const [error, setError] = useState("");
 	const reading = useRef<AbortController | null>(null);
-	const writing = useRef<AbortController | null>(null);
+	const writing = useRef<Promise<SyncResponse> | null>(null);
+	const delayed = useRef<number | undefined>(undefined);
+	const queued = useRef(false);
 	const peer = status?.peers.find(p => p.id === active) ?? status?.peers[0];
 	const busy = !!saving;
 
@@ -217,8 +223,24 @@ function SyncPanel() {
 		setIssued(current => current && peers.some(p => p.id === current.id) ? current : undefined);
 		setReadError("");
 	}, []);
-	const refresh = useCallback(async (mode: "manual" | "poll" | "sessions" = "manual") => {
-		if (writing.current || (mode !== "manual" && reading.current)) return;
+	const refresh = useCallback(async function refresh(mode: "manual" | "poll" | "sessions" | "event" = "manual") {
+		if (document.hidden || document.visibilityState === "hidden") return;
+		if (mode === "event") {
+			if (queued.current || delayed.current !== undefined) return;
+			delayed.current = window.setTimeout(() => {
+				delayed.current = undefined;
+				void refresh("poll");
+			}, 150);
+			return;
+		}
+		if (writing.current || (mode !== "manual" && reading.current)) {
+			queued.current = true;
+			return;
+		}
+		// A fresh read (including a manual refresh or peer switch) covers all prior events.
+		clearTimeout(delayed.current);
+		delayed.current = undefined;
+		queued.current = false;
 		reading.current?.abort();
 		const task = new AbortController();
 		reading.current = task;
@@ -236,19 +258,25 @@ function SyncPanel() {
 		if (task.signal.aborted) return;
 		reading.current = null;
 		setLoading(false);
+		if (queued.current) void refresh("poll");
 	}, [display]);
+	useServerResync(() => { void refresh("event"); });
 	useEffect(() => {
-		function poll() {
-			if (!document.hidden && document.visibilityState !== "hidden") void refresh("poll");
-		}
+		const off = hub?.subscribe("session-sync-changed", () => { void refresh("event"); });
+		return () => { off?.(); };
+	}, [hub, refresh]);
+	useEffect(() => {
+		function poll() { void refresh("poll"); }
 		void refresh();
 		const timer = setInterval(poll, 15_000);
 		document.addEventListener("visibilitychange", poll);
 		return () => {
 			clearInterval(timer);
+			clearTimeout(delayed.current);
 			document.removeEventListener("visibilitychange", poll);
 			reading.current?.abort();
-			writing.current?.abort();
+			// Leave a submitted command running, but detach its result from this panel.
+			writing.current = null;
 		};
 	}, [refresh]);
 
@@ -257,11 +285,11 @@ function SyncPanel() {
 		const interruptedRead = !!reading.current;
 		reading.current?.abort();
 		reading.current = null;
-		const task = new AbortController();
+		const task = request(undefined, command);
 		writing.current = task;
 		setLoading(false); setSaving(command.op); setError("");
-		const next = await request(task.signal, command);
-		if (task.signal.aborted) return false;
+		const next = await task;
+		if (writing.current !== task) return false;
 		writing.current = null;
 		setSaving(undefined);
 		if ("error" in next) {
@@ -281,8 +309,9 @@ function SyncPanel() {
 			setActive(added?.id);
 			setIssued(added && next.token ? { id: added.id, token: next.token } : undefined);
 		}
-		// POST already returned fresh status. Pulling can also change the list of local sessions.
-		if (interruptedRead || (command.op === "run" && command.direction !== "push")) void refresh("sessions");
+		// A queued or imminent status read already includes the local sessions list.
+		if (queued.current) void refresh("poll");
+		else if (delayed.current === undefined && (interruptedRead || (command.op === "run" && command.direction !== "push"))) void refresh("sessions");
 		return true;
 	}
 	function switchPeer(id: string) {

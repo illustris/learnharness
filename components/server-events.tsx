@@ -244,7 +244,7 @@ export function createNotifyHub() {
 				const names = payload.sections;
 				if (!Array.isArray(names)) return;
 				const sections = IMPORT_SETTINGS_SECTIONS.filter(section => names.includes(section));
-				payload = { sections };
+				payload = "sync" in payload && payload.sync === true ? { sections, sync: true } : { sections };
 				resync("import", sections);
 			}
 			if (!set) return;
@@ -387,7 +387,7 @@ export function ServerEventsProvider({ children, connect, workspace }: { childre
 function ImportNotice() {
 	const hub = useNotifyHub();
 	const [visible, setVisible] = useState(false);
-	useServerEvent("workspace-imported", () => setVisible(true));
+	useServerEvent("workspace-imported", ({ sync }) => { if (!sync) setVisible(true); });
 	if (!visible) return null;
 	return <div role="status" className="fixed right-4 bottom-4 z-50 flex max-w-[calc(100vw-2rem)] flex-wrap items-center gap-3 rounded-lg border bg-popover px-4 py-3 text-sm shadow-lg">
 		Workspace imported.

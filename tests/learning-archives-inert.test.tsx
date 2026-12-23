@@ -110,7 +110,24 @@ test("installed renderers cannot consume imported tools, worker deliveries, ques
 			</ImportedPartContext.Provider>
 		</>;
 	};
-	const ui = await mountPluginChrome(frontend, render(true));
+	const ui = await mountPluginChrome(frontend, render(true), {
+		prepareDom({ window }) {
+			// Linkedom has no geometry observer for the scrollable tool payloads.
+			const restore: (() => void)[] = [];
+			function supply(target: object, key: string, value: unknown) {
+				const previous = Object.getOwnPropertyDescriptor(target, key);
+				Object.defineProperty(target, key, { configurable: true, value });
+				restore.push(() => {
+					if (previous) Object.defineProperty(target, key, previous);
+					else Reflect.deleteProperty(target, key);
+				});
+			}
+			supply(globalThis, "ResizeObserver", class { observe() {} disconnect() {} });
+			supply(window.HTMLElement.prototype, "clientHeight", 100);
+			supply(window.HTMLElement.prototype, "scrollHeight", 100);
+			return () => restore.forEach(fn => fn());
+		},
+	});
 	try {
 		const text = ui.document.body.textContent!;
 		for (const expected of ["Saved result", "Saved brief", "Public question", "Saved answer", "Saved submission", "archived source"]) assert.ok(text.includes(expected), expected);

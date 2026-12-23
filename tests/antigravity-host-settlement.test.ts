@@ -8,7 +8,7 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import { createFauxCore, createProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { buildSubagentSteer } from "../src/core/contracts.ts";
-import { subscribe } from "../src/core/events.ts";
+import { subscribe } from "../src/core/event-bus.ts";
 import type { LhMessage } from "../src/core/native-messages.ts";
 import type { AntigravityResumeReference } from "../src/core/antigravity-resume.ts";
 import type { PluginQuestionSnapshot } from "../src/core/plugin-questions.ts";

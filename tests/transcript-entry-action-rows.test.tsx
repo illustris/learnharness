@@ -573,8 +573,8 @@ test("text capture reads the real host safety-link label but not link controls o
 
 test("production Chat admits real transcript rows and isolates a scoped refresh from its content and neighbors", async () => {
 	const messages: LhMessage[] = [
-		{ id: "learner", role: "user", timestamp: 1, content: "My synthetic question." },
 		assistant("archived", [text("Imported tutor prose.")]),
+		{ id: "learner", role: "user", timestamp: 1, content: "My synthetic question." },
 		assistant("lesson", [text("Visible **tutor** prose."), { type: "thinking", thinking: "PRIVATE_REASONING" }, call("read", { path: "test.txt" }), call("read", { path: "test2.txt" }), text("  ")]),
 		{ id: "context", role: "custom", customType: "compaction", display: true, content: "PRIVATE_SUMMARY", timestamp: 6, details: { firstKeptMessageId: "lesson", tokensBefore: 3000, at: "fixture" } },
 		{ id: "before-pending", role: "user", timestamp: 7, content: "A separate segment." },
@@ -693,6 +693,8 @@ test("production Chat admits real transcript rows and isolates a scoped refresh 
 		assert.equal(row.querySelector('[data-transcript-plugin-action]'), null);
 		assert.equal(tutor.parentElement, row);
 		assert.ok(tutor.isConnected);
-		assert.equal(column.querySelectorAll(".lh-transcript-action-rail").length, 2, "only the native side rails are still mounted");
+		const remaining = column.querySelectorAll(".lh-transcript-action-rail");
+		assert.deepEqual(Array.from(remaining, rail => rail.querySelector("[data-side-segment-id]")?.getAttribute("data-side-segment-id")),
+			["archived", "lesson", "pending"], "only native side rails remain, including the imported step");
 	} finally { await f.close(); }
 });

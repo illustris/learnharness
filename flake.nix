@@ -81,7 +81,7 @@
 					};
 
 					nodejs = pkgs.nodejs_26;
-					npmDepsHash = "sha256-cfnQ56LWdJbmdgSmylOfkZA6CivOQdj/nAjk66xkXYc=";
+					npmDepsHash = "sha256-v5aAqfHuXEJKQApZJtFP59Z+5puOs1amR8IfL8pWGGQ=";
 					npmFlags = [ "--ignore-scripts" ];
 
 					env.NEXT_TELEMETRY_DISABLED = "1";

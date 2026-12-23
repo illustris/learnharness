@@ -1,5 +1,5 @@
 import {randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
-import type {SyncDirection} from '../../core/session-sync.ts';
+import type {SyncDirection,SyncPeerStatus} from '../../core/session-sync.ts';
 import {withWorkspaceUse,waitForArchiveCut} from '../../core/workspace-use.ts';
 import {validateChat} from '../../store/learning-archives/chat.ts';
 import {readLive,recordIds} from '../../store/learning-archives/inventory.ts';
@@ -220,6 +220,27 @@ export async function offer(id:string,chatIds:string[]) {
 			requireSync(!active.has(chatId),'selection_stale');
 			requireSync(await queueOffer(p,chatId),'not_found');
 		}
+	});
+}
+// Called under the owner writer after reconciling incoming offers. A new
+// invitation ID must not bypass a prior stop or conflict for this session.
+export function acceptIncoming(p:Peer) {
+	if(!p.autoAccept||p.autoAccept==='off')return;
+	const excluded=new Set<string>();
+	for(const s of p.shares)if(!live(s))excluded.add(s.chatId);
+	for(const s of p.shares) {
+		if(s.state!=='offered'||s.source===p.role||excluded.has(s.chatId))continue;
+		if(!s.present||p.autoAccept==='all')s.state='accepted';
+	}
+}
+export function setAutoAccept(id:string,mode:SyncPeerStatus['autoAccept']) {
+	return update(async list=>{
+		const p=findPeer(list,id);
+		requireSync(permits(p.allow,p.role==='host'?'push':'pull'),'forbidden');
+		p.autoAccept=mode;
+		if(mode==='off')return;
+		for(const s of p.shares)if(s.state==='offered'&&s.source!==p.role)await reconcile(s);
+		acceptIncoming(p);
 	});
 }
 export async function accept(id:string,offerId:string,present:boolean) {

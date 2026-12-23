@@ -17,7 +17,7 @@ const pairingToken = `lhs1_${"a".repeat(43)}`;
 
 function connector(name: string, allow: SyncDirection): SyncPeerStatus {
 	const id = name.toLowerCase();
-	return { id, name, role: "connector", origin: `https://${id}.invalid`, allow, automatic: allow, autoOffer: false, shares: [], running: false };
+	return { id, name, role: "connector", origin: `https://${id}.invalid`, allow, automatic: allow, autoOffer: false, autoAccept: "off", shares: [], running: false };
 }
 
 async function open(t: TestContext, status: SyncStatus) {
@@ -200,6 +200,30 @@ it("automatically offers sessions only on the selected sending link without chan
 	assert.doesNotMatch(ui.messages("alert"), /no longer available/);
 });
 
+it("scopes automatic acceptance to the receiving peer and requires extra consent for matching local copies", async t => {
+	const alpha = connector("Alpha", "both"), beta = connector("Beta", "push");
+	const ui = await open(t, { canHost: false, peers: [alpha, beta] });
+	const toggle = (name: string) => [...ui.host.querySelectorAll("label")]
+		.find(label => label.textContent?.includes(name))?.querySelector("input");
+	const automatic = () => toggle("Automatically accept sessions");
+	const existing = () => toggle("Also link matching local copies");
+	assert.ok(automatic() && !automatic()!.checked && !existing());
+	alpha.autoAccept = "new";
+	await ui.check(automatic());
+	assert.ok(automatic()?.checked && existing() && !existing()!.checked);
+	assert.match(ui.host.textContent!, /may sync back to this peer/);
+	alpha.autoAccept = "all";
+	await ui.check(existing());
+	await ui.click("Beta");
+	assert.ok(!automatic() && !existing());
+	await ui.click("Alpha");
+	assert.ok(existing()?.checked);
+	alpha.autoAccept = "off";
+	await ui.check(automatic());
+	assert.ok(!automatic()?.checked && !existing());
+	assert.deepEqual(ui.posts, ["new", "all", "off"].map(autoAccept => ({ op: "autoAccept", peerId: alpha.id, autoAccept })));
+});
+
 it("requires renewed consent for an existing copy, renders an untrusted title as text and can decline instead", async t => {
 	const peer = connector("Alpha", "pull");
 	const offer: SyncShareStatus = { offerId: "incoming", chatId: "c", title: '<img id="foreign-title" src="bad">', source: "host", state: "offered", present: false };
@@ -216,7 +240,7 @@ it("requires renewed consent for an existing copy, renders an untrusted title as
 	await ui.click("Refresh");
 	assert.ok(ui.button("Accept").disabled && !ui.button("Decline").disabled);
 	assert.match(ui.host.textContent!, /existing|already/i);
-	await ui.check(ui.host.querySelector<HTMLInputElement>('input[type="checkbox"]'));
+	await ui.check(ui.host.querySelector<HTMLInputElement>('li input[type="checkbox"]'));
 	offer.state = "accepted";
 	await ui.click("Accept");
 	assert.deepEqual(ui.posts.at(-1), { op: "accept", peerId: peer.id, offerId: offer.offerId, present: true });
@@ -267,7 +291,7 @@ it("connects with a masked token, bounds automatic and manual sync by the grant,
 });
 
 it("shows a newly issued host token only until dismissal and revokes the selected grant", async t => {
-	const old: SyncPeerStatus = { id: "old", name: "Tablet", role: "host", allow: "push", autoOffer: false, shares: [], running: false };
+	const old: SyncPeerStatus = { id: "old", name: "Tablet", role: "host", allow: "push", autoOffer: false, autoAccept: "off", shares: [], running: false };
 	const status: SyncStatus = { canHost: true, peers: [old] };
 	const ui = await open(t, status);
 	assert.ok(!ui.find("Offer selected") && !ui.input("New sync token"));

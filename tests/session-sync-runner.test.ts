@@ -285,6 +285,7 @@ test("an outbound-only connector exchanges consent and selected native histories
 	}
 	await local({ op: "offer", peerId: pull.peerId, chatIds: [b.id] }, 403);
 	await local({ op: "autoOffer", peerId: pull.peerId, enabled: true }, 403);
+	await local({ op: "autoAccept", peerId: push.peerId, autoAccept: "new" }, 403);
 	await host(alpha, { op: "offer", peerId: push.hostId, chatIds: [a.id] }, 403);
 	assert.equal(requests, before, "forbidden directions must not dial");
 	await local({ op: "offer", peerId: push.peerId, chatIds: [a.id] });
@@ -303,4 +304,23 @@ test("an outbound-only connector exchanges consent and selected native histories
 	assert.deepEqual(ids(alpha), [a.id]);
 	assert.deepEqual(ids(beta), [d.id]);
 	assert.deepEqual(readdirSync(join(localRoot, "chats")).sort(), ["A.json", "B.json", "C.json", `${d.id}.json`].sort());
+
+	// Neither side needs to open Settings again. In particular a connector
+	// must announce its acceptance before asking for the newly offered ZIP.
+	await host(alpha, { op: "autoAccept", peerId: push.hostId, autoAccept: "new" });
+	const sentLesson = seed("E", "Automatic upload");
+	await local({ op: "offer", peerId: push.peerId, chatIds: [sentLesson.id] });
+	await run(push, "push", "push");
+	assert.deepEqual(runAs(alpha, () => chatStore.getChat(sentLesson.id)!.messages), sentLesson.messages);
+	await local({ op: "autoAccept", peerId: pull.peerId, autoAccept: "new" });
+	await host(beta, { op: "autoOffer", peerId: pull.hostId, enabled: true });
+	const receivedLesson = runAs(beta, () => {
+		const { id } = chatStore.createChat("Automatic download");
+		chatStore.saveMessages(id, [newUserMessage("Offered and accepted in one run")]);
+		return chatStore.getChat(id)!;
+	});
+	await run(pull, "pull", "pull");
+	assert.deepEqual(readLocal(receivedLesson.id).messages, receivedLesson.messages);
+	assert.equal(peer(await host(beta), pull.name).shares.find(s => s.chatId === receivedLesson.id)?.state, "accepted");
+	await run(pull, "pull");
 });

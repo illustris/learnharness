@@ -4,7 +4,7 @@ import {fileId,uuid} from '../../store/learning-archives/records.ts';
 import {hashPattern,isDirection,permits,type Peer,type Share} from '../../store/session-sync.ts';
 import {promote} from './archive.ts';
 import {requireSync} from './errors.ts';
-import {end,live,reconcile} from './state.ts';
+import {acceptIncoming,end,live,reconcile} from './state.ts';
 
 type Offer=Pick<Share,'offerId'|'chatId'|'identity'|'title'>;
 export interface Exchange {
@@ -83,4 +83,5 @@ export async function merge(p:Peer,remote:Exchange,originId:string) {
 		if(!live(s))continue;
 		requireSync(s.state==='accepted');promote(s,received);
 	}
+	acceptIncoming(p);
 }

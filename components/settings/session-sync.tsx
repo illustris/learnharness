@@ -18,6 +18,7 @@ type Command =
 	| { op: "connect"; name: string; origin: string; token: string }
 	| { op: "automatic"; peerId: string; automatic: SyncDirection | "off" }
 	| { op: "autoOffer"; peerId: string; enabled: boolean }
+	| { op: "autoAccept"; peerId: string; autoAccept: SyncPeerStatus["autoAccept"] }
 	| { op: "run"; peerId: string; direction: SyncDirection }
 	| { op: "remove"; peerId: string }
 	| { op: "offer"; peerId: string; chatIds: string[] }
@@ -106,9 +107,12 @@ function Share({ peer, share, busy, send }: Controls & { peer: SyncPeerStatus; s
 function Link({ peer, chats, busy, send }: Controls & { peer: SyncPeerStatus; chats: ChatListItem[] }) {
 	const [selected, choose] = useState(() => new Set<string>());
 	const offerHelp = useId();
+	const acceptHelp = useId();
 	const host = peer.role === "host";
 	const allowed = peer.allow === "both" ? directions : [peer.allow];
 	const canOffer = allowed.includes(host ? "pull" : "push");
+	const canAccept = allowed.includes(host ? "push" : "pull");
+	const autoAccept = peer.autoAccept === "new" || peer.autoAccept === "all";
 	const available = useMemo(() => {
 		if (!canOffer) return [];
 		const shared = new Set<string>();
@@ -122,6 +126,9 @@ function Link({ peer, chats, busy, send }: Controls & { peer: SyncPeerStatus; ch
 	}
 	async function autoOffer(enabled: boolean) {
 		if (await send({ op: "autoOffer", peerId: peer.id, enabled }) && enabled) choose(new Set());
+	}
+	function setAutoAccept(mode: SyncPeerStatus["autoAccept"]) {
+		void send({ op: "autoAccept", peerId: peer.id, autoAccept: mode });
 	}
 	const result = peer.lastResult;
 	const reconnect = !host && ["peer_unauthorized", "origin_mismatch", "forbidden"].includes(peer.lastError ?? "");
@@ -156,6 +163,22 @@ function Link({ peer, chats, busy, send }: Controls & { peer: SyncPeerStatus; ch
 				Offer existing and new sessions to <bdi>{peer.name}</bdi> at the next sync, including imports from other links. Each offer still needs acceptance.
 				{peer.autoOffer && " Stopped or declined sessions stay excluded. Turning this off keeps pending offers and linked sessions."}
 			</p>
+		</div>}
+		{canAccept && <div className="space-y-1">
+			<label className="flex items-center gap-2 font-medium">
+				<input type="checkbox" checked={autoAccept} disabled={busy || (reconnect && !autoAccept)} aria-describedby={acceptHelp}
+					onChange={e => setAutoAccept(e.currentTarget.checked ? "new" : "off")} />
+				Automatically accept sessions
+			</label>
+			<p id={acceptHelp} className="text-muted-foreground">
+				Accept pending and future invitations from <bdi>{peer.name}</bdi> without asking. Only enable this for a trusted peer.
+				{autoAccept && " Previously stopped, declined or conflicted sessions still need approval. Turning this off keeps linked sessions."}
+			</p>
+			{autoAccept && <label className="flex items-start gap-2 pl-5">
+				<input type="checkbox" className="mt-0.5" checked={peer.autoAccept === "all"} disabled={busy || (reconnect && peer.autoAccept !== "all")}
+					onChange={e => setAutoAccept(e.currentTarget.checked ? "all" : "new")} />
+				<span>Also link matching local copies{canOffer ? ". Their contents and changes may sync back to this peer." : "."}</span>
+			</label>}
 		</div>}
 		<ul className="max-h-72 space-y-2 overflow-y-auto empty:hidden">
 			{peer.shares.map(share => share.state !== "stopped" && <Share key={`${share.offerId}:${share.present}`} peer={peer} share={share} busy={busy} send={send} />)}

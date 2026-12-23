@@ -27,6 +27,8 @@ export interface SyncPeerStatus {
 	allow: SyncDirection;
 	automatic?: SyncDirection | 'off';
 	autoOffer: boolean;
+	/** Only 'all' consents to linking existing matching copies. */
+	autoAccept: 'off' | 'new' | 'all';
 	shares: SyncShareStatus[];
 	lastRunAt?: string;
 	lastResult?: SyncRunResult;

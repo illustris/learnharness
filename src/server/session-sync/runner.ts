@@ -3,7 +3,7 @@ import type {SyncDirection,SyncRunResult} from '../../core/session-sync.ts';
 import {LOCAL_USER,runAs} from '../../core/user-context.ts';
 import {workspaceOwner} from '../../core/workspace-use.ts';
 import {digest} from '../../store/learning-archives/records.ts';
-import {permits,tokenPattern,type Connector,type Peer} from '../../store/session-sync.ts';
+import {permits,tokenPattern,type Connector,type Peer,type Share} from '../../store/session-sync.ts';
 import {ensureSyncOrigin} from '../learning-archives/origin.ts';
 import {ensureRecovered,forEachWorkspace} from '../learning-archives/recovery.ts';
 import {failure,requireSync,safeFailure} from './errors.ts';
@@ -41,13 +41,17 @@ export async function connect(name:string,origin:string,token:string,signal:Abor
 async function exchange(peerId:string,signal:AbortSignal) {
 	await loadOwner(peerId);
 	const p=connector(await peers(),peerId),originId=await localOrigin();
-	const reply=await sendExchange(p,envelope(p,originId),signal);
+	const request=envelope(p,originId);
+	const reply=await sendExchange(p,request,signal);
 	signal.throwIfAborted();
-	return update(async list=>{
+	const peer=await update(async list=>{
 		const now=connector(list,peerId);
 		requireSync(now.origin===p.origin&&now.token===p.token&&await localOrigin()===originId,'origin_mismatch');
 		await merge(now,reply,originId);return now;
 	});
+	const announced=new Set(request.accepted);
+	const unannounced=(s:Share)=>s.source==='host'&&s.state==='accepted'&&!announced.has(s.offerId);
+	return {peer,unannounced};
 }
 async function sync(peerId:string,direction:SyncDirection,signal:AbortSignal) {
 	const initial=connector(await peers(),peerId);
@@ -59,12 +63,16 @@ async function sync(peerId:string,direction:SyncDirection,signal:AbortSignal) {
 	const errors=new Map<string,string|undefined>();
 	let lastError:string|undefined;
 	try {
-		let peer=await exchange(peerId,signal);
+		let round=await exchange(peerId,signal);
+		// A host cannot serve a new offer until it learns of our acceptance.
+		// Announce once now; further arrivals wait for the next exchange.
+		if(round.peer.shares.some(round.unannounced))round=await exchange(peerId,signal);
 		for(const sending of [false,true]) {
 			if(!permits(direction,sending?'push':'pull'))continue;
 			let reconcile=false;
+			const {peer,unannounced}=round;
 			for(const s of peer.shares) {
-				if(s.state!=='accepted'||skipped.has(s.offerId)||(sending&&!s.present))continue;
+				if(s.state!=='accepted'||unannounced(s)||skipped.has(s.offerId)||(sending&&!s.present))continue;
 				const ref={peerId,offerId:s.offerId,originId:peer.remoteOriginId};
 				try {
 					const changed=await (sending?push:pull)(peer,ref,signal);
@@ -86,7 +94,7 @@ async function sync(peerId:string,direction:SyncDirection,signal:AbortSignal) {
 					else {result.failed++;errors.set(s.offerId,error.code);lastError=error.code;}
 				}
 			}
-			if(reconcile)peer=await exchange(peerId,signal);
+			if(reconcile)round=await exchange(peerId,signal);
 		}
 	} catch(e) {
 		const error=safeFailure(e);lastError=error.code;result.failed++;throw error;

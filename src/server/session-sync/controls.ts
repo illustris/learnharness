@@ -1,6 +1,6 @@
 import type {SyncStatus} from '../../core/session-sync.ts';
 import {object} from '../../store/learning-archives/json.ts';
-import {isDirection,permits} from '../../store/session-sync.ts';
+import {isAutoAccept,isDirection,permits} from '../../store/session-sync.ts';
 import {apiRequestRefusal} from '../desktop-access.ts';
 import {hostedConfig} from '../hosted-config.ts';
 import {jsonBody} from '../learning-archives/http.ts';
@@ -8,7 +8,7 @@ import {failure,requireSync} from './errors.ts';
 import {syncResponse} from './http.ts';
 import {fields,id} from './protocol.ts';
 import {connect,connector,needsPairing,running,runPeerSync} from './runner.ts';
-import {accept,issue,loadOwner,offer,peers,remove,setAutoOffer,stop,update} from './state.ts';
+import {accept,issue,loadOwner,offer,peers,remove,setAutoAccept,setAutoOffer,stop,update} from './state.ts';
 
 async function action(request:Request):Promise<Pick<SyncStatus,'token'|'result'>> {
 	requireSync(request.headers.get('content-type')?.split(';')[0]==='application/json');
@@ -38,6 +38,9 @@ async function action(request:Request):Promise<Pick<SyncStatus,'token'|'result'>
 			return {result:await runPeerSync(peerId,direction,request.signal)};
 		case 'remove':
 			fields(input,'op','peerId');await remove(peerId);break;
+		case 'autoAccept':
+			fields(input,'op','peerId','autoAccept');requireSync(isAutoAccept(input.autoAccept));
+			await setAutoAccept(peerId,input.autoAccept);break;
 		case 'autoOffer':
 			fields(input,'op','peerId','enabled');requireSync(typeof input.enabled==='boolean');
 			await setAutoOffer(peerId,input.enabled);break;
@@ -61,7 +64,8 @@ export function sessionSyncPeers(request:Request) {
 		if(request.method==='GET')await loadOwner();
 		const extra=request.method==='POST'?await action(request):{};
 		const status:SyncStatus={canHost:!!hostedConfig(),...extra,peers:(await peers()).map(p=>({
-			id:p.id,name:p.name,role:p.role,allow:p.allow,autoOffer:p.autoOffer??false,running:running(p.id),
+			id:p.id,name:p.name,role:p.role,allow:p.allow,running:running(p.id),
+			autoOffer:p.autoOffer??false,autoAccept:p.autoAccept??'off',
 			...(p.role==='connector'&&{origin:p.origin,automatic:p.automatic}),
 			lastRunAt:p.lastRunAt,lastError:p.lastError,lastResult:p.lastResult,
 			shares:p.shares.map(({offerId,chatId,title,source,state,present,lastError})=>({offerId,chatId,title,source,state,present,lastError})),

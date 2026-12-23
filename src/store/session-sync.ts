@@ -13,7 +13,8 @@ export type Share = SyncShareStatus & {
 	base?:SessionReceipt;
 	pending?:{deliveryId:string;revision:string;base:SessionReceipt};
 };
-type Common = Pick<SyncPeerStatus,'id'|'name'|'allow'|'lastRunAt'|'lastResult'|'lastError'> & {shares:Share[];autoOffer?:boolean};
+type Common = Pick<SyncPeerStatus,'id'|'name'|'allow'|'lastRunAt'|'lastResult'|'lastError'> &
+	Partial<Pick<SyncPeerStatus,'autoOffer'|'autoAccept'>> & {shares:Share[]};
 export type Host = Common & {role:'host';tokenHash:string;remoteOriginId?:string};
 export type Connector = Common & {
 	role:'connector';origin:string;token:string;remoteOriginId:string;automatic:SyncDirection|'off';
@@ -24,6 +25,9 @@ export const tokenPattern=/^lhs1_[A-Za-z0-9_-]{43}$/;
 export const hashPattern=/^[0-9a-f]{64}$/;
 export function isDirection(value:unknown):value is SyncDirection {
 	return value==='push'||value==='pull'||value==='both';
+}
+export function isAutoAccept(value:unknown):value is SyncPeerStatus['autoAccept'] {
+	return value==='off'||value==='new'||value==='all';
 }
 export function permits(allow:SyncDirection,direction:SyncDirection):boolean {
 	return allow==='both'||allow===direction;
@@ -92,7 +96,7 @@ function checkShares(peer:Peer) {
 	}
 }
 
-const commonKeys=['id','name','role','allow','remoteOriginId','shares','autoOffer','lastRunAt','lastResult','lastError'];
+const commonKeys=['id','name','role','allow','remoteOriginId','shares','autoOffer','autoAccept','lastRunAt','lastResult','lastError'];
 const hostKeys=[...commonKeys,'tokenHash'],connectorKeys=[...commonKeys,'origin','token','automatic'];
 function decode(source:string):Peer[] {
 	const record=strictJson<{version:1;peers:Peer[]}>(source);
@@ -108,6 +112,8 @@ function decode(source:string):Peer[] {
 		valid(isDirection(peer.allow));
 		valid(peer.autoOffer===undefined||typeof peer.autoOffer==='boolean');
 		valid(!peer.autoOffer||permits(peer.allow,peer.role==='host'?'pull':'push'));
+		valid(peer.autoAccept===undefined||isAutoAccept(peer.autoAccept));
+		valid(!peer.autoAccept||peer.autoAccept==='off'||permits(peer.allow,peer.role==='host'?'push':'pull'));
 		valid(peer.lastError===undefined||errors.includes(peer.lastError));
 		if(peer.lastRunAt!==undefined) {
 			const time=peer.lastRunAt;

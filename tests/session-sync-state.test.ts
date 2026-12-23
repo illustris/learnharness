@@ -33,7 +33,7 @@ const { ArchiveError, digest, uuid } = await import("../src/store/learning-archi
 const { readPeers, writePeers } = await import("../src/store/session-sync.ts");
 const { ensureSyncOrigin, readOrigin } = await import("../src/server/learning-archives/origin.ts");
 const { branchKey } = await import("../src/server/learning-archives/receipts.ts");
-const { accept, authorize, grantFor, issue, loadOwner, offer, peers, remove, stop } = await import("../src/server/session-sync/state.ts");
+const { accept, authorize, grantFor, issue, loadOwner, offer, peers, remove, setAutoOffer, stop } = await import("../src/server/session-sync/state.ts");
 const { deleteIdleChatRecord } = await import("../src/server/chats.ts");
 const { stores } = await import("../src/server/stores.ts");
 const { folderDeletionScope } = await import("../src/core/index.ts");
@@ -181,6 +181,24 @@ test("a corrupt or symlinked registry cannot be read or replaced and does not di
 	await runAs(healthy, async () => assert.equal((await authorize(token, peerId)).id, peerId));
 });
 
+test("auto-offer fails atomically on unsafe records, then persists once across concurrent requests", () => runAs(user(), async () => {
+	const { peerId } = await host();
+	const file = save(chat("first"));
+	const unsafe = join(userPaths().chats, "second.json");
+	symlinkSync(file, unsafe);
+	await assert.rejects(setAutoOffer(peerId, true), ArchiveError);
+	const prior = (await readPeers())[0]!;
+	assert.ok(!prior.autoOffer);
+	assert.deepEqual(prior.shares, []);
+	rmSync(unsafe);
+	await Promise.all([setAutoOffer(peerId, true), setAutoOffer(peerId, true)]);
+	const peer = (await readPeers())[0]!;
+	assert.equal(peer.autoOffer, true);
+	assert.deepEqual(peer.shares.map(s => s.chatId), ["first"]);
+	await stop(peerId, peer.shares[0]!.offerId);
+	await loadOwner(peerId);
+	assert.deepEqual((await readPeers())[0]!.shares.map(s => s.state), ["stopped"]);
+}));
 test("overlapping batches serialize without partial offers; stale decisions cannot affect reselection", () => runAs(user(), async () => {
 	const { peerId } = await host();
 	for (const id of ["a", "b", "c"]) save(chat(id));

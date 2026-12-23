@@ -26,6 +26,7 @@ export interface SyncPeerStatus {
 	origin?: string;
 	allow: SyncDirection;
 	automatic?: SyncDirection | 'off';
+	autoOffer: boolean;
 	shares: SyncShareStatus[];
 	lastRunAt?: string;
 	lastResult?: SyncRunResult;

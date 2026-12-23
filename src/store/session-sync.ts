@@ -13,7 +13,7 @@ export type Share = SyncShareStatus & {
 	base?:SessionReceipt;
 	pending?:{deliveryId:string;revision:string;base:SessionReceipt};
 };
-type Common = Pick<SyncPeerStatus,'id'|'name'|'allow'|'lastRunAt'|'lastResult'|'lastError'> & {shares:Share[]};
+type Common = Pick<SyncPeerStatus,'id'|'name'|'allow'|'lastRunAt'|'lastResult'|'lastError'> & {shares:Share[];autoOffer?:boolean};
 export type Host = Common & {role:'host';tokenHash:string;remoteOriginId?:string};
 export type Connector = Common & {
 	role:'connector';origin:string;token:string;remoteOriginId:string;automatic:SyncDirection|'off';
@@ -92,7 +92,7 @@ function checkShares(peer:Peer) {
 	}
 }
 
-const commonKeys=['id','name','role','allow','remoteOriginId','shares','lastRunAt','lastResult','lastError'];
+const commonKeys=['id','name','role','allow','remoteOriginId','shares','autoOffer','lastRunAt','lastResult','lastError'];
 const hostKeys=[...commonKeys,'tokenHash'],connectorKeys=[...commonKeys,'origin','token','automatic'];
 function decode(source:string):Peer[] {
 	const record=strictJson<{version:1;peers:Peer[]}>(source);
@@ -106,6 +106,8 @@ function decode(source:string):Peer[] {
 		ids.add(peer.id);
 		valid(typeof peer.name==='string'&&peer.name===peer.name.trim()&&peer.name.length>=1&&peer.name.length<=80);
 		valid(isDirection(peer.allow));
+		valid(peer.autoOffer===undefined||typeof peer.autoOffer==='boolean');
+		valid(!peer.autoOffer||permits(peer.allow,peer.role==='host'?'pull':'push'));
 		valid(peer.lastError===undefined||errors.includes(peer.lastError));
 		if(peer.lastRunAt!==undefined) {
 			const time=peer.lastRunAt;

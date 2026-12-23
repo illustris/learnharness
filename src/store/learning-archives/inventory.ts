@@ -36,18 +36,23 @@ async function names(dir:string) {
 	valid(new Set(names.map(n=>n.toLowerCase())).size===names.length,'Case collision in workspace.');
 	return names;
 }
+export async function* recordIds(kind:'chat'|'job'|'theme') {
+	const dir=kind==='theme'?themesDir():privatePath(root(),kind+'s');
+	for(const name of await names(dir)) {
+		if(!/\.json$/i.test(name))continue;
+		valid(name.endsWith('.json'));
+		yield name.slice(0,-5);
+	}
+}
 export async function captureInventory(dir:string,workspace=true,selected?:Set<string>):Promise<Inventory> {
-	const base=root(),records:StagedRecord[]=[];
+	const records:StagedRecord[]=[];
 	const keys:ArchiveKey[]=[];
 	const singletons:ArchiveKind[]=['nodes','chains','sessions','coverage','sources','organization','positions','graph-format'];
 	if(workspace) singletons.push('settings','render','drawing-pad','rich-code-blocks','flashcards');
 	for(const kind of singletons) keys.push({kind,id:''});
 	for(const kind of ['chat','job','theme'] as const) {
 		if(kind==='theme'&&!workspace) continue;
-		for(const name of await names(kind==='theme'?themesDir():privatePath(base,kind+'s'))) {
-			if(!/\.json$/i.test(name))continue;
-			valid(name.endsWith('.json'));
-			const id=name.slice(0,-5);
+		for await(const id of recordIds(kind)) {
 			if(kind==='chat' && selected && !selected.has(id)) continue;
 			keys.push({kind,id});
 		}

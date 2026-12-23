@@ -17,7 +17,7 @@ const pairingToken = `lhs1_${"a".repeat(43)}`;
 
 function connector(name: string, allow: SyncDirection): SyncPeerStatus {
 	const id = name.toLowerCase();
-	return { id, name, role: "connector", origin: `https://${id}.invalid`, allow, automatic: allow, shares: [], running: false };
+	return { id, name, role: "connector", origin: `https://${id}.invalid`, allow, automatic: allow, autoOffer: false, shares: [], running: false };
 }
 
 async function open(t: TestContext, status: SyncStatus) {
@@ -175,6 +175,31 @@ it("discards late reads and clears private selections when switching links", asy
 	assert.deepEqual(ui.posts, [{ op: "offer", peerId: beta.id, chatIds: ["b"] }]);
 });
 
+it("automatically offers sessions only on the selected sending link without changing its schedule", async t => {
+	const alpha = connector("Alpha", "push"), beta = connector("Beta", "pull");
+	alpha.automatic = "off";
+	const ui = await open(t, { canHost: false, peers: [alpha, beta] });
+	const toggle = () => [...ui.host.querySelectorAll("label")].find(label => label.textContent?.includes("Automatically offer all sessions"))?.querySelector("input");
+	assert.ok(toggle() && !toggle()!.checked);
+	assert.match(ui.host.textContent!, /including imports from other links/);
+	await ui.check(ui.choice("Linear algebra"));
+	alpha.autoOffer = true;
+	alpha.shares = chats.map(chat => ({ offerId: chat.id, chatId: chat.id, title: chat.title, source: "connector", state: "offered", present: true }));
+	await ui.check(toggle());
+	assert.deepEqual(ui.posts, [{ op: "autoOffer", peerId: alpha.id, enabled: true }]);
+	assert.ok(toggle()?.checked && !ui.find("Offer selected") && ui.find("Withdraw"));
+	assert.match(ui.host.textContent!, /Turning this off keeps pending offers/);
+	await ui.click("Beta");
+	assert.equal(toggle(), undefined);
+	await ui.click("Alpha");
+	assert.ok(toggle()?.checked);
+	alpha.autoOffer = false;
+	await ui.check(toggle());
+	assert.deepEqual(ui.posts.at(-1), { op: "autoOffer", peerId: alpha.id, enabled: false });
+	assert.ok(!toggle()?.checked && ui.find("Withdraw") && ui.button("Offer selected").disabled);
+	assert.doesNotMatch(ui.messages("alert"), /no longer available/);
+});
+
 it("requires renewed consent for an existing copy, renders an untrusted title as text and can decline instead", async t => {
 	const peer = connector("Alpha", "pull");
 	const offer: SyncShareStatus = { offerId: "incoming", chatId: "c", title: '<img id="foreign-title" src="bad">', source: "host", state: "offered", present: false };
@@ -242,7 +267,7 @@ it("connects with a masked token, bounds automatic and manual sync by the grant,
 });
 
 it("shows a newly issued host token only until dismissal and revokes the selected grant", async t => {
-	const old: SyncPeerStatus = { id: "old", name: "Tablet", role: "host", allow: "push", shares: [], running: false };
+	const old: SyncPeerStatus = { id: "old", name: "Tablet", role: "host", allow: "push", autoOffer: false, shares: [], running: false };
 	const status: SyncStatus = { canHost: true, peers: [old] };
 	const ui = await open(t, status);
 	assert.ok(!ui.find("Offer selected") && !ui.input("New sync token"));

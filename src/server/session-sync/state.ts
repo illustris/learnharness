@@ -2,7 +2,7 @@ import {randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
 import type {SyncDirection} from '../../core/session-sync.ts';
 import {withWorkspaceUse,waitForArchiveCut} from '../../core/workspace-use.ts';
 import {validateChat} from '../../store/learning-archives/chat.ts';
-import {readLive} from '../../store/learning-archives/inventory.ts';
+import {readLive,recordIds} from '../../store/learning-archives/inventory.ts';
 import {object,strictJson} from '../../store/learning-archives/json.ts';
 import {owner} from '../../store/learning-archives/paths.ts';
 import {bound,digest,limits,utf8} from '../../store/learning-archives/records.ts';
@@ -140,12 +140,18 @@ export async function reconcile(s:Share) {
 	// planner can distinguish a committed replay from intervening creation.
 	return info;
 }
-export async function loadOwner(peerId?:string) {
+export async function loadOwner(exchangePeerId?:string) {
 	await locked(()=>withWorkspaceUse(async()=>{
 		const list=await current();let changed=false;
-		for(const p of list)if(!peerId||p.id===peerId)for(const s of p.shares)if(live(s)) {
-			const before=s.present;
-			await reconcile(s);if(!live(s)||s.present!==before)changed=true;
+		for(const p of list) {
+			if(exchangePeerId&&p.id!==exchangePeerId)continue;
+			for(const s of p.shares)if(live(s)) {
+				const before=s.present;
+				await reconcile(s);if(!live(s)||s.present!==before)changed=true;
+			}
+			// Discover new sessions when preparing a connector exchange, not
+			// during status polling or startup grant indexing.
+			if(exchangePeerId&&await queueAutomaticOffers(p))changed=true;
 		}
 		if(changed)await save(list);else index(list);
 	}));
@@ -179,6 +185,32 @@ export async function issue(name:string,allow:SyncDirection) {
 export function remove(id:string) {
 	return update(list=>{list.splice(list.indexOf(findPeer(list,id)),1);});
 }
+async function queueOffer(p:Peer,chatId:string) {
+	const info=await chatInfo(chatId);
+	if(!info)return false;
+	p.shares.push({offerId:randomUUID(),chatId,...info,source:p.role,state:'offered',present:true});
+	return true;
+}
+
+// Run under the owner writer. All prior decisions, including a decline or
+// conflict, reserve the ID. Only an explicit manual offer can reopen it.
+export async function queueAutomaticOffers(p:Peer) {
+	if(!p.autoOffer)return false;
+	const known=new Set(p.shares.map(s=>s.chatId));
+	const before=p.shares.length;
+	for await(const chatId of recordIds('chat')) {
+		if(!known.has(chatId))await queueOffer(p,chatId);
+	}
+	return p.shares.length!==before;
+}
+export function setAutoOffer(id:string,enabled:boolean) {
+	return update(async list=>{
+		const p=findPeer(list,id);
+		requireSync(permits(p.allow,outbound(p)),'forbidden');
+		p.autoOffer=enabled;
+		if(enabled)await queueAutomaticOffers(p);
+	});
+}
 export async function offer(id:string,chatIds:string[]) {
 	try {selection({scope:'sessions',chatIds});}catch {throw failure('invalid_body');}
 	await update(async list=>{
@@ -186,8 +218,7 @@ export async function offer(id:string,chatIds:string[]) {
 		const active=new Set(p.shares.filter(live).map(s=>s.chatId));
 		for(const chatId of chatIds) {
 			requireSync(!active.has(chatId),'selection_stale');
-			const info=await chatInfo(chatId);requireSync(info,'not_found');
-			p.shares.push({offerId:randomUUID(),chatId,...info,source:p.role,state:'offered',present:true});
+			requireSync(await queueOffer(p,chatId),'not_found');
 		}
 	});
 }

@@ -271,7 +271,7 @@ async function capture(page, selector, name) {
 }
 
 async function selectSession(page, container, search) {
-	const checkbox = `${container} input[type=checkbox]`;
+	const checkbox = `${container} fieldset input[type=checkbox]`;
 	await page.waitForFunction(sel => document.querySelectorAll(sel).length === 2, {}, checkbox);
 	await page.type(search, title);
 	await page.waitForFunction(sel => document.querySelectorAll(sel).length === 1, {}, checkbox);
@@ -348,10 +348,23 @@ async function hostGrant(page, button) {
 	await noToken();
 	await capture(page, button('Withdraw'), 'sync-pending');
 
-	stage = 'session sync withdrawal and revocation';
+	stage = 'session sync withdrawal and automatic offers';
 	const [withdrawn] = await actionPeers('Withdraw');
 	assert.ok(!withdrawn.shares.some(share => share.state === 'offered'));
 	await page.waitForSelector(button('Withdraw'), { hidden: true });
+	const policy = 'Automatically offer all sessions';
+	const [enabled] = await actionPeers(policy);
+	assert.equal(enabled.autoOffer, true);
+	assert.equal(enabled.shares.find(s => s.chatId === id).state, 'stopped');
+	assert.equal(enabled.shares.filter(s => s.state === 'offered').length, 1);
+	await page.waitForSelector(button('Withdraw'), { visible: true });
+	await capture(page, button(policy), 'sync-auto-offer');
+	const [refreshed] = await actionPeers('Refresh', 'GET');
+	assert.equal(refreshed.autoOffer, true);
+	const [disabled] = await actionPeers(policy);
+	assert.equal(disabled.autoOffer, false);
+	assert.deepEqual(disabled.shares, enabled.shares);
+	stage = 'session sync revocation';
 	assert.equal((await actionPeers('Revoke token')).length, 0);
 	await page.waitForSelector(button('Revoke token'), { hidden: true });
 	await noToken();

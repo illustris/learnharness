@@ -125,7 +125,7 @@ async function issue(u: User, allow: SyncDirection = "both", name = "Laptop") {
 	contained(JSON.stringify(status));
 	const peer = status.peers.find(p => p.name === name)!;
 	assert.ok(status.canHost && uuid.test(peer.id));
-	assert.deepEqual(peer, { id: peer.id, name, allow, role: "host", shares: [], running: false });
+	assert.deepEqual(peer, { id: peer.id, name, allow, role: "host", autoOffer: false, shares: [], running: false });
 	return { peerId: peer.id, originId: randomUUID(), token };
 }
 type Link = { peerId: string; originId: string; token: string };
@@ -295,12 +295,14 @@ test("controls validate exact operations, unique selections and immutable grant 
 	for (const body of [
 		{ op: "issue", name: " ", allow: "both" }, { op: "issue", name: "a".repeat(81), allow: "both" },
 		{ op: "issue", name: "Bad", allow: "off" }, { op: "remove", peerId, owner: "PRIVATE_owner" },
+		{ op: "autoOffer", peerId, enabled: "false" }, { op: "autoOffer", peerId, enabled: true, chatIds: [] },
 		{ op: "offer", peerId, chatIds: ["alpha"], scope: "workspace" }, { op: "remove", peerId, remoteOriginId: randomUUID() },
 		{ op: "accept", peerId, offerId: randomUUID(), present: "false" }, '{"op":"issue","op":"issue","name":"Bad","allow":"both"}',
 		...[[], ["../bad"], ["alpha", "alpha"]].map(chatIds => ({ op: "offer", peerId, chatIds })),
 	]) await refused(browser(u, body), 400, "invalid_body");
 	await refused(browser(u, { op: "offer", peerId, chatIds: ["alpha", "missing"] }), 404, "not_found");
 	await refused(browser(u, { op: "offer", peerId: incoming.peerId, chatIds: ["alpha"] }), 403, "forbidden");
+	await refused(browser(u, { op: "autoOffer", peerId: incoming.peerId, enabled: true }), 403, "forbidden");
 	await refused(browser(u, { op: "run", peerId, direction: "pull" }), 403, "forbidden");
 	await refused(browser(u, { op: "automatic", peerId, automatic: "off" }), 403, "forbidden");
 	assert.deepEqual((await action(u)).peers.map(p => p.shares), [[], []]);
@@ -347,6 +349,41 @@ test("malformed or partial envelopes never pin an origin or publish a prefix of 
 	assert.deepEqual((await action(u)).peers[0]!.shares, [{ offerId: row.offerId, chatId: row.chatId, title: row.title, source: "connector", state: "offered", present: false }]);
 });
 
+test("automatic host offers include current and future sessions only on the chosen link, without reopening decisions", async () => {
+	const u = user(), link = await issue(u), sibling = await issue(u, "pull", "Other");
+	const { peerId } = link;
+	const toggle = (enabled: boolean) => action(u, { op: "autoOffer", peerId, enabled });
+	save(u, "first"); save(u, "second");
+	await action(u, { op: "offer", peerId, chatIds: ["first"] });
+	const initial = (await toggle(true)).peers[0]!;
+	assert.equal(initial.autoOffer, true);
+	assert.deepEqual(initial.shares.map(s => s.chatId), ["first", "second"]);
+	const [first, second] = initial.shares;
+	assert.deepEqual((await exchange(link)).offers.map(o => o.offerId), [first!.offerId, second!.offerId]);
+	await refused(pull(link, second!.offerId), 404, "not_found");
+	await action(u, { op: "stop", peerId, offerId: first!.offerId });
+	save(u, "next"); save(u, "incoming");
+	const incoming = invitation("incoming");
+	const response = await exchange(link, { offers: [incoming], closed: [{ offerId: second!.offerId, reason: "stopped" }] });
+	assert.deepEqual(response.offers.map(o => o.chatId), ["next"]);
+	assert.deepEqual(response.accepted, []);
+	assert.ok(!("autoOffer" in response));
+	assert.deepEqual((await exchange(link)).offers, response.offers);
+	assert.deepEqual((await exchange(sibling)).offers, []);
+	const next = response.offers[0]!;
+	await exchange(link, { accepted: [next.offerId] });
+	await toggle(false);
+	save(u, "later");
+	assert.deepEqual((await exchange(link)).offers, response.offers);
+	const again = (await toggle(true)).peers[0]!;
+	assert.deepEqual(again.shares.map(s => [s.chatId, s.state]), [
+		["first", "stopped"], ["second", "stopped"], ["incoming", "offered"], ["next", "accepted"], ["later", "offered"],
+	]);
+	await action(u, { op: "offer", peerId, chatIds: ["first"] });
+	const reopened = (await exchange(link)).offers.find(s => s.chatId === "first");
+	assert.ok(reopened && reopened.offerId !== first!.offerId);
+});
+
 test("simultaneous offers conflict on both IDs; terminal decisions dominate retries and require fresh consent", async () => {
 	const u = user(), link = await issue(u), { peerId } = link;
 	const remote = invitation("topic", "remote title");
@@ -360,6 +397,7 @@ test("simultaneous offers conflict on both IDs; terminal decisions dominate retr
 	assert.deepEqual(new Set(conflict.closed), new Set(ids.map(offerId => ({ offerId, reason: "conflict" }))));
 	assert.deepEqual(conflict.offers, []);
 	assert.deepEqual(conflict.accepted, []);
+	await action(u, { op: "autoOffer", peerId, enabled: true });
 	assert.deepEqual(await exchange(link, { closed: ids.map(offerId => ({ offerId, reason: "stopped" })) }), conflict);
 	assert.deepEqual(await exchange(link, { offers: [remote], accepted: [local.offerId] }), conflict);
 	await action(u, offer);

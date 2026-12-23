@@ -21,6 +21,7 @@ const {safeFetchOverride,createAddressCheckedAgent,isPublicAddress}=await import
 const {connect,initializeSessionSync,runPeerSync}=await import('../src/server/session-sync/runner.ts');
 const {peers,update,remove}=await import('../src/server/session-sync/state.ts');
 const {POST}=await import('../app/api/session-sync/peers/route.ts');
+const {chatStore}=await import('../src/store/chats.ts');
 const token=()=>'lhs1_'+randomBytes(32).toString('base64url');
 const signal=new AbortController().signal;
 after(()=>{delete safeFetchOverride.current;rmSync(root,{recursive:true,force:true});});
@@ -82,11 +83,14 @@ test('one five-minute runner survives an offline peer, skips overlap and observe
 	const alpha='https://alpha.invalid',beta='https://beta.invalid';
 	const ids=new Map([[alpha,randomUUID()],[beta,randomUUID()]]);
 	const calls:string[]=[];
+	const offers=new Map<string,string[]>();
 	let offline=false,denied=false;
 	const started=Promise.withResolvers<void>(),released=Promise.withResolvers<void>();
 	let pause=false;
 	safeFetchOverride.current=async(url,init)=>{
 		const target=new URL(url);calls.push(target.origin);
+		const body=JSON.parse(String(init.body));
+		offers.set(target.origin,body.offers.map((row:{chatId:string})=>row.chatId));
 		assert.equal(target.pathname,'/api/session-sync');assert.equal(target.search,'');
 		assert.equal(init.redirect,'error');assert.equal(init.cache,'no-store');assert.equal(init.credentials,'omit');
 		const headers=new Headers(init.headers);assert.ok(headers.has('authorization')&&!headers.has('cookie'));
@@ -97,6 +101,11 @@ test('one five-minute runner survives an offline peer, skips overlap and observe
 	};
 	await connect('Alpha',alpha,token());await connect('Beta',beta,token());
 	const [first,second]=await peers();assert.ok(first&&second);
+	const existing=chatStore.createChat('Existing');
+	const enabled=await POST(new Request('http://localhost/api/session-sync/peers',{method:'POST',headers:{'content-type':'application/json'},
+		body:JSON.stringify({op:'autoOffer',peerId:second.id,enabled:true})}));
+	assert.equal(enabled.status,200);
+	assert.equal((await enabled.json()).peers[1].shares[0].chatId,existing.id);
 	calls.length=0;offline=true;
 	t.mock.timers.enable({apis:['setInterval']});
 	// Retain the real timer callback's promise so assertions wait for disk I/O, not a sleep.
@@ -105,8 +114,11 @@ test('one five-minute runner survives an offline peer, skips overlap and observe
 	const intervals=t.mock.method(globalThis,'setInterval',(fn:()=>Promise<void>,delay:number)=>schedule(()=>{done=fn();},delay));
 	await Promise.all([initializeSessionSync(),initializeSessionSync()]);
 	assert.equal(intervals.mock.callCount(),1);
+	const later=chatStore.createChat('After startup');
 	t.mock.timers.tick(299_999);assert.deepEqual(calls,[]);
 	t.mock.timers.tick(1);await done;assert.deepEqual(calls,[alpha,beta]);
+	assert.deepEqual(offers.get(alpha),[]);
+	assert.deepEqual(offers.get(beta),[existing.id,later.id]);
 	const state=await peers();assert.equal(state[0]?.lastError,'peer_unavailable');assert.equal(state[1]?.lastResult?.failed,0);
 	offline=false;pause=true;
 	const manual=runPeerSync(second.id,'pull',signal);await started.promise;

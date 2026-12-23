@@ -17,6 +17,7 @@ type Command =
 	| { op: "issue"; name: string; allow: SyncDirection }
 	| { op: "connect"; name: string; origin: string; token: string }
 	| { op: "automatic"; peerId: string; automatic: SyncDirection | "off" }
+	| { op: "autoOffer"; peerId: string; enabled: boolean }
 	| { op: "run"; peerId: string; direction: SyncDirection }
 	| { op: "remove"; peerId: string }
 	| { op: "offer"; peerId: string; chatIds: string[] }
@@ -104,6 +105,7 @@ function Share({ peer, share, busy, send }: Controls & { peer: SyncPeerStatus; s
 
 function Link({ peer, chats, busy, send }: Controls & { peer: SyncPeerStatus; chats: ChatListItem[] }) {
 	const [selected, choose] = useState(() => new Set<string>());
+	const offerHelp = useId();
 	const host = peer.role === "host";
 	const allowed = peer.allow === "both" ? directions : [peer.allow];
 	const canOffer = allowed.includes(host ? "pull" : "push");
@@ -117,6 +119,9 @@ function Link({ peer, chats, busy, send }: Controls & { peer: SyncPeerStatus; ch
 	const stale = selected.size > 0 && available.reduce((n, chat) => n + Number(selected.has(chat.id)), 0) !== selected.size;
 	async function offer() {
 		if (await send({ op: "offer", peerId: peer.id, chatIds: [...selected] })) choose(new Set());
+	}
+	async function autoOffer(enabled: boolean) {
+		if (await send({ op: "autoOffer", peerId: peer.id, enabled }) && enabled) choose(new Set());
 	}
 	const result = peer.lastResult;
 	const reconnect = !host && ["peer_unauthorized", "origin_mismatch", "forbidden"].includes(peer.lastError ?? "");
@@ -141,11 +146,22 @@ function Link({ peer, chats, busy, send }: Controls & { peer: SyncPeerStatus; ch
 			{result && <>{result.pushed} pushed, {result.pulled} pulled, {result.unchanged} unchanged, {result.conflicts} conflicts, {result.failed} failed.</>}
 		</p>}
 		{peer.lastError && <p role="alert" className="text-error">Sync error: {peer.lastError}.{reconnect && " Disconnect and reconnect with a new token."}</p>}
-		<ul className="space-y-2 empty:hidden">
+		{canOffer && <div className="space-y-1">
+			<label className="flex items-center gap-2 font-medium">
+				<input type="checkbox" checked={peer.autoOffer} disabled={busy || (reconnect && !peer.autoOffer)} aria-describedby={offerHelp}
+					onChange={e => void autoOffer(e.currentTarget.checked)} />
+				Automatically offer all sessions
+			</label>
+			<p id={offerHelp} className="text-muted-foreground">
+				Offer existing and new sessions to <bdi>{peer.name}</bdi> at the next sync, including imports from other links. Each offer still needs acceptance.
+				{peer.autoOffer && " Stopped or declined sessions stay excluded. Turning this off keeps pending offers and linked sessions."}
+			</p>
+		</div>}
+		<ul className="max-h-72 space-y-2 overflow-y-auto empty:hidden">
 			{peer.shares.map(share => share.state !== "stopped" && <Share key={`${share.offerId}:${share.present}`} peer={peer} share={share} busy={busy} send={send} />)}
 		</ul>
 		{peer.shares.some(s => s.state === "accepted") && <p className="text-muted-foreground">Imported pending work stays paused. Open the session to resume it.</p>}
-		{canOffer && <div className="space-y-2">
+		{canOffer && (!peer.autoOffer || available.length > 0) && <div className="space-y-2">
 			<SessionPicker chats={available} selected={selected} choose={choose} disabled={busy} allowSelectAll={false} label="Search sessions to share" />
 			{stale && <p role="alert" className="text-error">A selected session is no longer available. Clear selection and choose again.</p>}
 			<button type="button" className={button} disabled={busy || !selected.size || stale} onClick={() => void offer()}>Offer selected</button>

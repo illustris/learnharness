@@ -284,6 +284,7 @@ test("an outbound-only connector exchanges consent and selected native histories
 		await local({ op: "automatic", peerId: link.peerId, automatic: direction }, 403);
 	}
 	await local({ op: "offer", peerId: pull.peerId, chatIds: [b.id] }, 403);
+	await local({ op: "autoOffer", peerId: pull.peerId, enabled: true }, 403);
 	await host(alpha, { op: "offer", peerId: push.hostId, chatIds: [a.id] }, 403);
 	assert.equal(requests, before, "forbidden directions must not dial");
 	await local({ op: "offer", peerId: push.peerId, chatIds: [a.id] });

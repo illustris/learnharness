@@ -14,7 +14,7 @@ import {appendUploadChunk} from '../learning-archives/uploads.ts';
 import {checkTransfer,freeze,receive,stageUpload,type Transfer} from './archive.ts';
 import {failure,requireSync,safeFailure} from './errors.ts';
 import {decimal,exchangeBody,fields,id,merge} from './protocol.ts';
-import {activity,authorize,checkGrant,envelope,grantFor,localOrigin,update} from './state.ts';
+import {activity,authorize,checkGrant,envelope,grantFor,localOrigin,queueAutomaticOffers,update} from './state.ts';
 
 export async function syncResponse(fn:()=>Promise<Response>) {
 	let response:Response;
@@ -126,6 +126,8 @@ export function sessionSyncExchange(request:Request):Promise<Response> {
 				const p=list.find(p=>p.id===peerId);checkGrant(p,token);
 				const originId=await localOrigin();
 				await merge(p,body,originId);
+				// Incoming invitations take precedence over automatic offers.
+				await queueAutomaticOffers(p);
 				return Response.json(envelope(p,originId));
 			});
 		});

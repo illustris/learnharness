@@ -8,7 +8,7 @@ import {failure,requireSync} from './errors.ts';
 import {syncResponse} from './http.ts';
 import {fields,id} from './protocol.ts';
 import {connect,connector,needsPairing,running,runPeerSync} from './runner.ts';
-import {accept,issue,loadOwner,offer,peers,remove,stop,update} from './state.ts';
+import {accept,issue,loadOwner,offer,peers,remove,setAutoOffer,stop,update} from './state.ts';
 
 async function action(request:Request):Promise<Pick<SyncStatus,'token'|'result'>> {
 	requireSync(request.headers.get('content-type')?.split(';')[0]==='application/json');
@@ -38,6 +38,9 @@ async function action(request:Request):Promise<Pick<SyncStatus,'token'|'result'>
 			return {result:await runPeerSync(peerId,direction,request.signal)};
 		case 'remove':
 			fields(input,'op','peerId');await remove(peerId);break;
+		case 'autoOffer':
+			fields(input,'op','peerId','enabled');requireSync(typeof input.enabled==='boolean');
+			await setAutoOffer(peerId,input.enabled);break;
 		case 'offer':
 			fields(input,'op','peerId','chatIds');requireSync(Array.isArray(input.chatIds));
 			await offer(peerId,input.chatIds);break;
@@ -58,7 +61,7 @@ export function sessionSyncPeers(request:Request) {
 		if(request.method==='GET')await loadOwner();
 		const extra=request.method==='POST'?await action(request):{};
 		const status:SyncStatus={canHost:!!hostedConfig(),...extra,peers:(await peers()).map(p=>({
-			id:p.id,name:p.name,role:p.role,allow:p.allow,running:running(p.id),
+			id:p.id,name:p.name,role:p.role,allow:p.allow,autoOffer:p.autoOffer??false,running:running(p.id),
 			...(p.role==='connector'&&{origin:p.origin,automatic:p.automatic}),
 			lastRunAt:p.lastRunAt,lastError:p.lastError,lastResult:p.lastResult,
 			shares:p.shares.map(({offerId,chatId,title,source,state,present,lastError})=>({offerId,chatId,title,source,state,present,lastError})),

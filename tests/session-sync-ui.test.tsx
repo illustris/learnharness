@@ -396,6 +396,12 @@ it("connects with a masked token, bounds automatic and manual sync by the grant,
 	assert.match(ui.messages("status"), /7/);
 	assert.match(ui.host.textContent!, /Sync stopped — resolve using Learning data export\/import, then share again/);
 	assert.ok(!ui.find("Stop sharing") && !ui.find("Accept"));
+	peer.shares.push({ ...peer.shares[0]!, offerId: "again", state: "offered" });
+	await ui.click("Push");
+	assert.ok(ui.find("Withdraw") && !/Conflict|Sync stopped/.test(ui.host.textContent!), "offering again replaces the old conflict");
+	peer.shares[1]!.state = "conflict";
+	await ui.click("Push");
+	assert.equal(ui.host.textContent!.match(/Sync stopped/g)?.length, 1, "a new conflict is still reported, once");
 	status.peers = [];
 	await ui.click("Disconnect");
 	assert.deepEqual(ui.posts.at(-1), { op: "remove", peerId: peer.id });

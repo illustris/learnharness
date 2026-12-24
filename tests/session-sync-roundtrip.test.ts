@@ -411,6 +411,21 @@ test("independent edits with equal identity stop only the divergent offers, with
 	assert.deepEqual(before(host), right);
 });
 
+test("a lesson that looked up another shared lesson keeps that reference in both directions", async () => {
+	const first = lesson("chat_first");
+	const second = lesson("chat_second", [newUserMessage("What did we cover?"), call("list", "list_propositions", { session: first.id }), reply("list", "list_propositions", null),
+		{ ...fauxAssistantMessage("Addition."), id: "summary" }]);
+	const { local, host } = await pair(first, second);
+	for (const { id } of [first, second]) await send(local, host, id);
+	assert.deepEqual(chat(host, second.id).messages, second.messages);
+	const answered = chat(host, second.id);
+	answered.messages.push({ ...fauxAssistantMessage("We covered addition."), id: "answer" });
+	put(host, answered);
+	await send(host, local, second.id);
+	assert.deepEqual(chat(local, second.id).messages, answered.messages);
+	for (const side of [local, host]) assert.equal((await share(side, second.id)).state, "accepted");
+});
+
 test("an occupied practice target cannot silently remap the native problem to a new graph identity", async t => {
 	const drill = practice();
 	const { local, host } = await pair(drill);

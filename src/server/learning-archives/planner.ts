@@ -71,7 +71,8 @@ export async function planImport(snapshot:PortableSnapshot,inventory:Inventory,o
 		}
 		const nodes=omit?[]:planNodes(ctx);
 		if(!omit) planSources(ctx);
-		for(const id of srcRefs.sources) if(!ctx.sources.has(id))ctx.sources.set(id,unbound(ctx,'source',id));
+		// Synced sessions keep their IDs, so a reference to another session is the same on both sides.
+		for(const id of srcRefs.sources) if(!ctx.sources.has(id))ctx.sources.set(id,history.sync?id:unbound(ctx,'source',id));
 		if(omit) warnings.push('Graph evidence, coverage and workspace preferences are omitted. References may be unbound.');
 		const selected=new Set<string>(),required=new Set<string>();
 		const sessions:ImportReview['sessions']=[],changes:StagedRecord[]=[],uncovered:string[]=[],sessionIds:string[]=[];

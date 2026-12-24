@@ -132,6 +132,9 @@ function Link({ peer, chats, busy, send }: Controls & { peer: SyncPeerStatus; ch
 	function setAutoAccept(mode: SyncPeerStatus["autoAccept"]) {
 		void send({ op: "autoAccept", peerId: peer.id, autoAccept: mode });
 	}
+	// Ended shares stay on record. Once a session is offered again, its newer row replaces the old conflict.
+	const latest = new Map(peer.shares.map(share => [share.chatId, share.offerId]));
+	const shown = peer.shares.filter(({ state, chatId, offerId }) => state !== "stopped" && (state !== "conflict" || latest.get(chatId) === offerId));
 	const result = peer.lastResult;
 	const reconnect = !host && ["peer_unauthorized", "origin_mismatch", "forbidden"].includes(peer.lastError ?? "");
 	return <div className="min-w-0 space-y-3">
@@ -184,7 +187,7 @@ function Link({ peer, chats, busy, send }: Controls & { peer: SyncPeerStatus; ch
 			</label>}
 		</div>}
 		<ul className="max-h-72 space-y-2 overflow-y-auto empty:hidden">
-			{peer.shares.map(share => share.state !== "stopped" && <Share key={`${share.offerId}:${share.present}`} peer={peer} share={share} busy={busy} send={send} />)}
+			{shown.map(share => <Share key={`${share.offerId}:${share.present}`} peer={peer} share={share} busy={busy} send={send} />)}
 		</ul>
 		{peer.shares.some(s => s.state === "accepted") && <p className="text-muted-foreground">Imported pending work stays paused. Open the session to resume it.</p>}
 		{canOffer && (!peer.autoOffer || available.length > 0) && <div className="space-y-2">

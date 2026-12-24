@@ -133,7 +133,11 @@ test("an outbound-only connector exchanges consent and selected native histories
 				}
 			});
 		}
-		const response = await machine(request);
+		// Next hands routes a proxied request, which Request's constructor cannot clone.
+		const response = await machine(new Proxy(request, { get(target, key) {
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		} }));
 		if (control?.op === "watch") waiting = false;
 		if (socket.signal.aborted) return;
 		const body = Buffer.from(await response.arrayBuffer());

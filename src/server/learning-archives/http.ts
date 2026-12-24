@@ -6,8 +6,9 @@ import {owner} from '../../store/learning-archives/paths.ts';
 import {releaseArchiveHold} from './holds.ts';
 
 export const chunkSize=4*MiB;
-export async function bodyBytes(request:Request|Response,maximum=chunkSize) {
-	const signal='signal' in request?request.signal:undefined;
+export type BodySource=Pick<Request,'body'|'headers'>&{signal?:AbortSignal};
+export async function bodyBytes(request:BodySource,maximum=chunkSize) {
+	const {signal}=request;
 	const length=request.headers.get('content-length');
 	if(length!==null) {
 		if(!/^\d+$/.test(length))throw new ArchiveError(400,'invalid_body','Invalid content length.');

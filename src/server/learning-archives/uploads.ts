@@ -3,7 +3,7 @@ import {charge} from '../../store/learning-archives/records.ts';
 import {object} from '../../store/learning-archives/json.ts';
 import {owner} from '../../store/learning-archives/paths.ts';
 import {ArchiveError,bound,limits,privatePath} from '../../store/learning-archives/records.ts';
-import {archiveResponse,bodyBytes,chunkSize,jsonBody} from './http.ts';
+import {archiveResponse,bodyBytes,chunkSize,jsonBody,type BodySource} from './http.ts';
 import {discard,lookup,operation,register,transfers,writing,type Upload} from './operations.ts';
 import {choice} from './selection.ts';
 
@@ -42,7 +42,7 @@ export function accessUpload(request:Request,id:string) {
 	});
 }
 
-export async function appendUploadChunk(request:Request,op:Upload,offset:number):Promise<number> {
+export async function appendUploadChunk(request:BodySource,op:Upload,offset:number):Promise<number> {
 	if(offset!==op.offset||op.offset===op.size)throw new ArchiveError(409,'upload_offset','Resume from the expected byte offset.',{nextOffset:op.offset,expectedOffset:op.offset});
 	const size=Math.min(chunkSize,op.size-op.offset);
 	const bytes=await bodyBytes(request,size);

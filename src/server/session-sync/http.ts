@@ -79,7 +79,8 @@ async function push(request:Request,peerId:string,token:string) {
 	try {
 		const response=await writing(op,async()=>{
 			signal.throwIfAborted();
-			const nextOffset=await appendUploadChunk(new Request(request,{signal}),op,offset);
+			// Next proxies route requests, so new Request(request) throws.
+			const nextOffset=await appendUploadChunk({body:request.body,headers:request.headers,signal},op,offset);
 			signal.throwIfAborted();
 			if(nextOffset!==size)return Response.json({nextOffset});
 			await receive(ref,op,deliveryId,revision,signal);

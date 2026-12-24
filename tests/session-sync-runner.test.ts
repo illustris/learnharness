@@ -164,8 +164,11 @@ test("an outbound-only connector exchanges consent and selected native histories
 				wire.emit("push");
 			}
 		}
+		// Next drops a route's framing headers and streams the body chunked.
+		for (const name of ["content-length", "content-encoding", "transfer-encoding"]) response.headers.delete(name);
 		res.writeHead(response.status, Object.fromEntries(response.headers));
-		res.end(body);
+		res.write(body);
+		res.end();
 	}
 	let relayError: unknown;
 	const server = createServer({

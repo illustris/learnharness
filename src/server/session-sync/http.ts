@@ -99,8 +99,9 @@ async function pull(ref:Transfer,request:Request) {
 	const signal=AbortSignal.any([frozen.signal,AbortSignal.timeout(30*60*1000)]);
 	const stream=createReadStream(frozen.file,{signal});
 	stream.once('close',()=>void frozen.dispose().catch(()=>{}));
+	// Next strips Content-Length from route responses, so send the size separately, as push does.
 	return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>,{headers:{
-		'Content-Type':'application/zip','Content-Length':String(frozen.size),'X-LH-Delivery':frozen.deliveryId,'X-LH-Revision':frozen.revision,
+		'Content-Type':'application/zip','X-LH-Size':String(frozen.size),'X-LH-Delivery':frozen.deliveryId,'X-LH-Revision':frozen.revision,
 	}});
 }
 async function watch(body:WatchRequest,peerId:string,token:string,signal:AbortSignal) {

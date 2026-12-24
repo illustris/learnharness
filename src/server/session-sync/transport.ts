@@ -86,7 +86,7 @@ export async function pull(peer:Connector,ref:Transfer,run:AbortSignal) {
 		response=await post(peer,JSON.stringify({v:1,op:'pull',originId,offerId:s.offerId}),signal);
 		signal.throwIfAborted();
 		if(response.status===204)return false;
-		const h=response.headers,size=decimal(h.get('content-length')),revision=h.get('x-lh-revision'),delivery=h.get('x-lh-delivery');
+		const h=response.headers,size=decimal(h.get('x-lh-size')),revision=h.get('x-lh-revision'),delivery=h.get('x-lh-delivery');
 		valid(h.get('content-type')==='application/zip'&&size>0&&revision&&hashPattern.test(revision)&&id(delivery)&&response.body);
 		bound(size,limits.zip);
 		await checkTransfer(ref,false);
